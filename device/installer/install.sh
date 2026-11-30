@@ -22,6 +22,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
   ca-certificates \
+  alsa-utils \
   cloud-guest-utils \
   curl \
   ffmpeg \
@@ -106,6 +107,14 @@ chmod 0440 /etc/sudoers.d/stream-hub-agent
 visudo -cf /etc/sudoers.d/stream-hub-agent >/dev/null
 
 systemctl daemon-reload
+install -m 0755 "${SOURCE_ROOT}/device/installer/audio/usb_audio_level.py" /usr/local/sbin/stream-hub-usb-audio
+install -m 0644 "${SOURCE_ROOT}/device/installer/systemd/stream-hub-usb-audio.service" /etc/systemd/system/stream-hub-usb-audio.service
+install -m 0644 "${SOURCE_ROOT}/device/installer/systemd/stream-hub-usb-audio@.service" /etc/systemd/system/stream-hub-usb-audio@.service
+install -d /etc/udev/rules.d
+install -m 0644 "${SOURCE_ROOT}/device/installer/audio/90-stream-hub-usb-audio.rules" /etc/udev/rules.d/90-stream-hub-usb-audio.rules
+systemctl daemon-reload
+udevadm control --reload-rules
+systemctl enable --now stream-hub-usb-audio.service
 systemctl restart systemd-journald
 systemctl disable --now getty@tty1.service >/dev/null 2>&1 || true
 systemctl enable stream-hub-clone-firstboot.service

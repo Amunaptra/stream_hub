@@ -54,6 +54,7 @@ def validate_stream_url(value: str) -> str:
 class StreamItem(BaseModel):
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
     enabled: bool = True
+    priority: bool = False
     seconds: int = Field(default=20, ge=0, le=86_400)
     url: str = Field(min_length=8, max_length=2_048)
 
@@ -80,6 +81,8 @@ class PlaylistConfig(BaseModel):
         ids = [stream.id for stream in self.streams]
         if len(ids) != len(set(ids)):
             raise ValueError("stream IDs must be unique")
+        if sum(stream.priority for stream in self.streams) > 1:
+            raise ValueError("only one priority stream is allowed per device")
         return self
 
 

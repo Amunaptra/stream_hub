@@ -9,6 +9,17 @@ readonly HUB_URL="${STREAM_HUB_IMAGE_HUB_URL:?Hub URL required}"
 readonly OUTPUT="${RELEASE_DIR}/stream-hub-odroid-c4-v${VERSION}-public.img"
 readonly PARTIAL="${OUTPUT}.partial"
 readonly MOUNT_DIR="${STREAM_HUB_IMAGE_MOUNT_DIR:-/mnt/stream-hub-image-build}"
+readonly ZSTD_THREADS="${STREAM_HUB_IMAGE_ZSTD_THREADS:-2}"
+
+# Never unmount another job's mount or silently replace an existing release.
+if mountpoint -q "${MOUNT_DIR}"; then
+  echo IMAGE_MOUNT_ALREADY_IN_USE >&2
+  exit 30
+fi
+if [[ -e "${PARTIAL}" || -e "${OUTPUT}" || -e "${OUTPUT}.zst" ]]; then
+  echo IMAGE_OUTPUT_ALREADY_EXISTS >&2
+  exit 31
+fi
 
 work="$(mktemp -d /tmp/stream-hub-image-build.XXXXXX)"
 loop=""
@@ -98,6 +109,13 @@ for service in stream-hub-clone-firstboot stream-player stream-agent; do
     "${package_root}/device/installer/systemd/${service}.service" \
     "${MOUNT_DIR}/etc/systemd/system/${service}.service"
 done
+install -m 0755 "${package_root}/device/installer/audio/usb_audio_level.py" "${MOUNT_DIR}/usr/local/sbin/stream-hub-usb-audio"
+for service in stream-hub-usb-audio stream-hub-usb-audio@; do
+  install -m 0644 "${package_root}/device/installer/systemd/${service}.service" "${MOUNT_DIR}/etc/systemd/system/${service}.service"
+done
+mkdir -p "${MOUNT_DIR}/etc/udev/rules.d" "${MOUNT_DIR}/etc/systemd/system/multi-user.target.wants"
+install -m 0644 "${package_root}/device/installer/audio/90-stream-hub-usb-audio.rules" "${MOUNT_DIR}/etc/udev/rules.d/90-stream-hub-usb-audio.rules"
+ln -sf /etc/systemd/system/stream-hub-usb-audio.service "${MOUNT_DIR}/etc/systemd/system/multi-user.target.wants/stream-hub-usb-audio.service"
 install -m 0644 \
   "${package_root}/device/installer/journald/stream-hub-storage.conf" \
   "${MOUNT_DIR}/etc/systemd/journald.conf.d/stream-hub-storage.conf"
@@ -180,7 +198,7 @@ mv "${PARTIAL}" "${OUTPUT}"
 echo IMAGE_RAW_READY
 sha256sum "${OUTPUT}" | tee "${OUTPUT}.sha256"
 echo IMAGE_COMPRESS_START
-zstd -T0 -6 -f "${OUTPUT}" -o "${OUTPUT}.zst"
+zstd -T"${ZSTD_THREADS}" -6 -f "${OUTPUT}" -o "${OUTPUT}.zst"
 zstd -t "${OUTPUT}.zst"
 sha256sum "${OUTPUT}.zst" | tee "${OUTPUT}.zst.sha256"
 

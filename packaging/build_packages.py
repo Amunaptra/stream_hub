@@ -46,7 +46,7 @@ def copy_entry(relative: str, package_root: Path) -> None:
         shutil.copytree(
             source,
             target,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", "*.egg-info"),
         )
     else:
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -67,7 +67,9 @@ def write_manifest(package_root: Path) -> None:
         f"{file_hash(path)}  {path.relative_to(package_root).as_posix()}"
         for path in files
     ]
-    (package_root / "MANIFEST.sha256").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (package_root / "MANIFEST.sha256").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8", newline="\n"
+    )
 
 
 def tar_filter(info: tarfile.TarInfo) -> tarfile.TarInfo:
@@ -116,6 +118,7 @@ def main() -> None:
     checksum_file.write_text(
         "".join(f"{file_hash(path)}  {path.name}\n" for path in archives),
         encoding="utf-8",
+        newline="\n",
     )
     for path in archives:
         print(path)

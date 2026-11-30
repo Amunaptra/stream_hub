@@ -504,11 +504,17 @@ function streamHealthView(stream, health) {
 function streamRow(stream = { id: "", enabled: true, seconds: 20, url: "" }, health = null) {
   const row = el("div", "stream-row");
   const enabled = document.createElement("input"); enabled.type = "checkbox"; enabled.checked = stream.enabled; enabled.className = "stream-enabled"; enabled.title = "Aktif";
+  const priority = document.createElement("input"); priority.type = "checkbox"; priority.checked = !!stream.priority; priority.className = "stream-priority";
+  const priorityLabel = el("label", "priority-choice", "Öncelikli"); priorityLabel.prepend(priority);
+  priorityLabel.title = "Cihaz başına tek öncelikli yayın. Aktif ve sağlıklıyken normal listeyi askıya alır; kapanınca listeye dönülür.";
+  priority.onchange = () => {
+    if (priority.checked) row.closest(".playlist")?.querySelectorAll(".stream-priority").forEach(other => { if (other !== priority) other.checked = false; });
+  };
   const id = document.createElement("input"); id.value = stream.id; id.placeholder = "Yayın ID"; id.className = "stream-id";
   const seconds = document.createElement("input"); seconds.type = "number"; seconds.min = "0"; seconds.max = "86400"; seconds.value = stream.seconds; seconds.className = "stream-seconds";
   const url = document.createElement("input"); url.value = stream.url; url.placeholder = "http(s), rtmp(s), rtsp(s), udp veya rtp://239.x.x.x:port"; url.className = "stream-url"; url.autocomplete = "off"; url.spellcheck = false;
   const remove = el("button", "btn ghost remove", "×"); remove.title = "Yayını kaldır"; remove.onclick = () => row.remove();
-  row.append(enabled, id, seconds, url, streamHealthView(stream, health), remove); return row;
+  row.append(enabled, id, seconds, url, priorityLabel, streamHealthView(stream, health), remove); return row;
 }
 
 function renderDrawer() {
@@ -576,6 +582,7 @@ function renderDrawer() {
   actions.append(add, addLibrary, send); sectionTitle.append(actions); playlistSection.append(sectionTitle);
   const healthById = new Map(streamHealth.map(item => [item.id, item]));
   const playlist = el("div", "playlist"); (config.streams || []).forEach(item => playlist.append(streamRow(item, healthById.get(item.id)))); if (!config.streams?.length) playlist.append(streamRow());
+  playlistSection.append(el("small", "", "Her cihazda yalnız bir öncelikli yayın seçilebilir. Aktif ve sağlıklıyken süre sınırı olmadan oynar; kapanınca normal listeye dönülür."));
   add.onclick = () => {
     if (playlist.children.length >= MAX_PLAYLIST_STREAMS) {
       toast(`Bir oynatma listesi en fazla ${MAX_PLAYLIST_STREAMS} yayın içerebilir`);
@@ -589,6 +596,7 @@ function renderDrawer() {
     const streams = [...playlist.querySelectorAll(".stream-row")].map(row => ({
       id: row.querySelector(".stream-id").value.trim(),
       enabled: row.querySelector(".stream-enabled").checked,
+      priority: row.querySelector(".stream-priority").checked,
       seconds: Number(row.querySelector(".stream-seconds").value),
       url: row.querySelector(".stream-url").value.trim(),
     })).filter(item => item.id || item.url);

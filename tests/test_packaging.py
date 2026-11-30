@@ -48,6 +48,13 @@ def test_release_builder_creates_independent_one_command_packages(tmp_path) -> N
         assert "stream-hub-odroid-test/requirements-device.txt" in names
         assert "stream-hub-odroid-test/MANIFEST.sha256" in names
         assert not any("__pycache__" in name for name in names)
+        assert not any(".egg-info" in name for name in names)
+        manifest = bundle.extractfile("stream-hub-odroid-test/MANIFEST.sha256").read()
+        assert b"\r" not in manifest
+        for line in manifest.decode().splitlines():
+            expected, filename = line.split("  ", 1)
+            data = bundle.extractfile("stream-hub-odroid-test/" + filename).read()
+            assert hashlib.sha256(data).hexdigest() == expected
 
     with tarfile.open(hub, "r:gz") as bundle:
         names = set(bundle.getnames())
@@ -67,6 +74,7 @@ def test_release_builder_creates_independent_one_command_packages(tmp_path) -> N
         assert not any("__pycache__" in name for name in names)
 
     checksum_lines = (tmp_path / "SHA256SUMS").read_text(encoding="utf-8").splitlines()
+    assert b"\r" not in (tmp_path / "SHA256SUMS").read_bytes()
     assert checksum_lines == [
         f"{sha256(odroid)}  {odroid.name}",
         f"{sha256(hub)}  {hub.name}",

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -12,11 +13,12 @@ import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from stream_agent.models import AudioSettings, PlaylistConfig, StreamItem
+from stream_agent.health import check_playlist, deterministic_initial_delay
 
 
 CONFIG_FILE = Path(
@@ -324,13 +326,105 @@ class PersistentMpv:
         return bool(self.get_property("idle-active"))
 
 
-def wait_for_stream_duration(player: PersistentMpv, seconds: int) -> str:
+class PriorityMonitor:
+    """Probe only the nominated source, off the playback thread.
+
+    Two positive samples enter priority mode; three negative samples leave it.
+    Source identity includes the URL so stale results cannot enable a new target.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._target: StreamItem | None = None
+        self._active = False
+        self._successes = 0
+        self._failures = 0
+        self._retry_at = 0.0
+        self._thread = threading.Thread(target=self._run, daemon=True, name="priority-health")
+
+    @staticmethod
+    def key(stream: StreamItem | None) -> tuple[str, str] | None:
+        return (stream.id, stream.url) if stream else None
+
+    def configure(self, streams: list[StreamItem]) -> None:
+        target = next((s for s in streams if s.enabled and s.priority), None)
+        with self._lock:
+            if self.key(target) != self.key(self._target):
+                self._active = False
+                self._successes = self._failures = 0
+                self._retry_at = 0.0
+            self._target = target
+
+    def observe(self, stream: StreamItem, healthy: bool) -> None:
+        with self._lock:
+            if self.key(stream) != self.key(self._target):
+                return
+            if time.monotonic() < self._retry_at:
+                return
+            if healthy:
+                self._successes += 1
+                self._failures = 0
+                if self._successes >= 2:
+                    self._active = True
+            else:
+                self._failures += 1
+                self._successes = 0
+                if self._failures >= 3:
+                    self._active = False
+
+    def current(self) -> StreamItem | None:
+        with self._lock:
+            return self._target if self._active else None
+
+    def defer(self) -> None:
+        # A source that probes well but cannot play must not starve normal rotation.
+        with self._lock:
+            self._active = False
+            self._successes = self._failures = 0
+            self._retry_at = time.monotonic() + 15.0
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1)
+
+    def _run(self) -> None:
+        try:
+            phase_key = Path("/etc/machine-id").read_text(encoding="ascii").strip()
+        except OSError:
+            phase_key = ""
+        self._stop.wait(deterministic_initial_delay(phase_key or socket.gethostname(), 5.0))
+        while not self._stop.is_set():
+            with self._lock:
+                target = self._target
+            if target is not None:
+                async def probe() -> bool:
+                    result = await asyncio.wait_for(
+                        check_playlist(PlaylistConfig(streams=[target])), timeout=12.0
+                    )
+                    return bool(result and result[0].ok)
+                try:
+                    healthy = asyncio.run(probe())
+                except Exception:
+                    healthy = False
+                self.observe(target, healthy)
+            self._stop.wait(5.0)
+
+
+def wait_for_stream_duration(
+    player: PersistentMpv, seconds: int, interrupt: Callable[[], bool] | None = None
+) -> str:
     started_at = time.monotonic()
     deadline = started_at + seconds if seconds > 0 else None
     last_progress_at = started_at
     last_position: float | None = None
 
     while not STOP_REQUESTED.is_set():
+        if interrupt is not None and interrupt():
+            return "priority-change"
         now = time.monotonic()
         if deadline is not None and now >= deadline:
             return "duration"
@@ -389,6 +483,22 @@ def wait_for_stream_duration(player: PersistentMpv, seconds: int) -> str:
     return "stopped"
 
 
+def should_restart_after_failure(
+    player: PersistentMpv, result: str, *, priority_playback: bool
+) -> bool:
+    if result not in {"stalled", "unavailable"}:
+        return False
+    if not priority_playback:
+        return True
+    try:
+        # A source ending is not an MPV failure. Preserve the window/last frame
+        # and let the next loadfile replace it with the normal playlist item.
+        player.get_property("idle-active")
+    except Exception:
+        return True
+    return False
+
+
 def request_stop(_signum: int, _frame: object) -> None:
     STOP_REQUESTED.set()
 
@@ -411,29 +521,38 @@ def main() -> int:
         return 2
 
     playlist_index = 0
+    priority = PriorityMonitor()
+    priority.start()
+    idle_stopped = False
     try:
         while not STOP_REQUESTED.is_set():
             try:
                 playlist = load_playlist()
-                enabled = [stream for stream in playlist.streams if stream.enabled]
+                priority.configure(playlist.streams)
+                enabled = [stream for stream in playlist.streams if stream.enabled and not stream.priority]
             except Exception as exc:
                 LOGGER.error("playlist load failed: %s", type(exc).__name__)
                 write_state("config-error")
                 STOP_REQUESTED.wait(3)
                 continue
 
-            if not enabled:
+            override = priority.current()
+            if not enabled and override is None:
+                if not idle_stopped:
+                    player.send(["stop"])
+                    idle_stopped = True
                 write_state("idle")
-                STOP_REQUESTED.wait(3)
+                STOP_REQUESTED.wait(1)
                 continue
 
-            if playlist_index >= len(enabled):
+            if enabled and playlist_index >= len(enabled):
                 playlist_index = 0
-            stream = enabled[playlist_index]
-            playlist_index = (playlist_index + 1) % len(enabled)
+            stream = override or enabled[playlist_index]
+            idle_stopped = False
 
-            if not source_is_reachable(stream.url):
+            if override is None and not source_is_reachable(stream.url):
                 LOGGER.warning("stream skipped offline stream=%s", stream.id)
+                playlist_index = (playlist_index + 1) % len(enabled)
                 STOP_REQUESTED.wait(1)
                 continue
 
@@ -445,13 +564,17 @@ def main() -> int:
                     stream.id,
                     type(exc).__name__,
                 )
+                if override is not None:
+                    priority.defer()
+                elif enabled:
+                    playlist_index = (playlist_index + 1) % len(enabled)
                 STOP_REQUESTED.wait(1)
                 continue
 
             write_state(
                 "playing",
                 stream,
-                message="persistent mpv loadfile",
+                message="priority takeover" if override else "persistent mpv loadfile",
                 load_ms=load_ms,
             )
             LOGGER.info(
@@ -460,8 +583,27 @@ def main() -> int:
                 stream.seconds,
                 load_ms,
             )
-            playback_result = wait_for_stream_duration(player, stream.seconds)
-            if playback_result in {"stalled", "unavailable"}:
+            def priority_changed() -> bool:
+                active = priority.current()
+                return (priority.key(active) != priority.key(stream)) if override else active is not None
+
+            playback_result = wait_for_stream_duration(
+                player, 0 if override else stream.seconds, priority_changed
+            )
+            if override is None and playback_result != "priority-change" and enabled:
+                playlist_index = (playlist_index + 1) % len(enabled)
+            if override is not None and playback_result in {"idle", "stalled", "unavailable"}:
+                priority.defer()
+            restart_needed = should_restart_after_failure(
+                player, playback_result, priority_playback=override is not None
+            )
+            if override is not None and playback_result in {"idle", "stalled", "unavailable"} and not restart_needed:
+                LOGGER.info(
+                    "priority source ended; resuming normal playlist in existing mpv stream=%s reason=%s",
+                    stream.id,
+                    playback_result,
+                )
+            if restart_needed:
                 write_state(
                     "reconnecting",
                     stream,
@@ -478,6 +620,7 @@ def main() -> int:
                     LOGGER.error("mpv restart failed error=%s", type(exc).__name__)
                     return 3
     finally:
+        priority.close()
         player.stop()
         write_state("stopped")
     return 0

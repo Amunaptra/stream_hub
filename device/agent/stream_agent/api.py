@@ -101,6 +101,7 @@ def create_app(
             agent_version=__version__,
             capabilities=[
                 "playlist",
+                "priority-playback",
                 "player-restart",
                 "reboot",
                 "stream-health",

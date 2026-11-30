@@ -2,7 +2,7 @@
 
 Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın oynatıcılarını merkezi bir web panelinden keşfetmek, izlemek ve yönetmek için geliştirilen sistemdir.
 
-> **Durum: v0.1.8 — merkezi ses yönetimi**
+> **Durum: v0.1.10 — kabul edilmiş öncelikli yayın ve ses yönetimi**
 >
 > Odroid C4, Ubuntu 22.04/aarch64 ve TrueNAS SCALE üzerinde gerçek cihazlarla
 > kurulum, golden-image klonlama, merkezi config, reboot ve yayın oynatma
@@ -14,6 +14,45 @@ Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın 
 > cihazlık filoda ve 42 kayıtlı yayın kaynağıyla doğrulandı.
 
 Sistem 15 Odroid cihazını merkezi olarak yönetmek üzere tasarlanmıştır. Cihazlar Hub olmasa da son geçerli oynatma listesiyle bağımsız çalışmaya devam eder.
+
+## v0.1.10 — öncelikli yayın, normal listeye dönüş ve USB ses politikası
+
+Öncelikli yayın ve normal listeye dönüş pilot kullanımda kullanıcı tarafından
+kabul edildi. **Normal listeye dönüşte kısa bir kopma olabilir**; kesintisiz
+veya kesinlikle siyahsız dönüş garantisi verilmez. Normal kaynak oynatılamazsa
+mevcut watchdog oynatıcıyı yeniden başlatabilir. Ayrıntılar:
+[v0.1.10 sürüm notları](docs/releases/v0.1.10.md).
+
+Cihazın oynatma listesinde bir kaynağın **Öncelikli** kutusunu işaretleyip
+**Kaydet ve gönder** ile uygulayın. Cihaz başına en fazla bir öncelikli kaynak
+seçilebilir; etkinleştirmek için kaynağın **Aktif** kutusu da açık olmalıdır.
+Kaynak sağlıklıyken normal döngü askıya alınır; öncelikli kaynağın süre alanı
+bu modda dikkate alınmaz. Kaynak kapanınca askıya alınan normal öğe baştan
+oynatılır, ardından normal liste sırası sürer. Kaydedilmiş liste değiştirilmez.
+Öncelik seçilmediyse önceki oynatma davranışı korunur.
+
+Yalnız seçilen kaynak arka planda kontrol edilir: kontrol tamamlandıktan sonra
+5 saniye beklenir. İki ardışık başarılı kontrol devralır, üç başarısız kontrol
+önceliği kaldırır. Açılışta cihazlar 0–5 saniye dağıtılır; bir kontrol en fazla
+12 saniye sürer. Dolayısıyla devralma ve geri dönüş anlık değildir. Player'ın
+mevcut oynatma ilerlemesi denetimi ayrıca korunur; oynatılamayan öncelikli
+kaynak 15 saniye beklemeye alınır ve yeniden iki başarılı kontrol gerektirir.
+Öncelikli kaynak kapanıp/donup normal listeye dönülürken MPV IPC hâlâ yanıt
+veriyorsa MPV yeniden başlatılmaz; aynı pencere üzerinde normal kaynak
+`loadfile replace` ile açılır. Yalnız MPV yanıt vermiyorsa yeniden başlatılır.
+Pilot kabulü bu davranışı ve normal listeye dönüşte olası kısa kopmayı kapsar;
+tamamen kesintisiz dönüş bu sürümün kabul şartı değildir.
+Hub kapalıyken de karar cihaz üzerinde verilir. Normal kaynak yokken ve
+öncelikli kaynak çevrimdışıyken cihaz bekler.
+
+Sağlık, kaynak erişimi/medya bilgisine dayanır; siyah veya sabit görüntü
+"yayın kapalı" anlamına gelmez. Yayın sunucusu etkinlik dışında da sağlıklı
+bir akış sunuyorsa bu özellik kendiliğinden etkinlik başlangıcını anlayamaz.
+Öncelikli yayın, etkinlik bitince gerçekten kapanan ayrı bir kaynak olmalıdır.
+
+Yeni paketler USB ses kartının donanım seviyesini açılışta ve yeniden
+takıldığında yüzde 100'e getiren politikayı da içerir. Bu işlem sesi açmaz;
+Hub ses aç/kapat, ses seviyesi ve USB/HDMI seçimi geçerliliğini korur.
 
 ## Bileşenler
 
