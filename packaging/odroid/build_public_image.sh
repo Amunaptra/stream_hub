@@ -286,11 +286,16 @@ EOF
 umount "${MOUNT_DIR}"
 losetup -d "${loop}"
 loop=""
-chmod 0644 \
+if ! chmod 0644 \
   "${OUTPUT}" \
   "${OUTPUT}.zst" \
   "${OUTPUT}.sha256" \
   "${OUTPUT}.zst.sha256" \
-  "${OUTPUT}.metadata.txt"
+  "${OUTPUT}.metadata.txt"; then
+  # Restricted NFSv4 ACL datasets can reject chmod despite allowing readers.
+  # Opt in only when the delivery account's read access is verified separately.
+  [[ "${STREAM_HUB_IMAGE_KEEP_ACL:-0}" == "1" ]] || exit 33
+  echo IMAGE_EXISTING_ACL_PRESERVED_VERIFY_DELIVERY_READ_ACCESS
+fi
 ls -lh "${OUTPUT}"*
 echo ODROID_IMAGE_DONE

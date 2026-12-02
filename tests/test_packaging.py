@@ -107,6 +107,14 @@ def test_device_package_supports_ubuntu_2204_python() -> None:
     assert 'requires-python = ">=3.10"' in project
 
 
+def test_image_builder_acl_exception_is_scoped_to_finished_artifacts():
+    script = (ROOT / 'packaging/odroid/build_public_image.sh').read_text(encoding='utf-8')
+    assert 'if ! chmod 0644 \\\n  "${OUTPUT}"' in script
+    assert 'if ! chmod 0644 \\\n  "${MOUNT_DIR}' not in script
+    assert '[[ "${STREAM_HUB_IMAGE_KEEP_ACL:-0}" == "1" ]] || exit 33' in script
+    assert script.index('if ! chmod 0644') > script.index('echo IMAGE_AUDIT_OK')
+
+
 def test_device_installer_supports_static_hub_and_waits_for_agent() -> None:
     installer = (ROOT / "device" / "installer" / "install.sh").read_text(
         encoding="utf-8"

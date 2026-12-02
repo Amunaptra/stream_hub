@@ -17,6 +17,8 @@ Sistem 15 Odroid cihazını merkezi olarak yönetmek üzere tasarlanmıştır. C
 
 ## v0.1.11 — yayın bazlı ana/yedek kaynak
 
+[v0.1.11 sürüm notları](docs/releases/v0.1.11.md).
+
 Her yayın satırında **Fallback** seçeneği ve açılan yedek adres alanı bulunur.
 Yedek adres alanındaki öneriler ortak kaynak havuzundan gelir. **Kaydet ve gönder**
 ile yalnız ilgili cihazın ayarı uygulanır. Varsayılan olarak fallback kapalıdır;
