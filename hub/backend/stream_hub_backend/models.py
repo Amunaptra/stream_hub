@@ -53,6 +53,7 @@ class HubPlayerState(BaseModel):
     status: str = "unknown"
     stream_id: str | None = None
     url: str | None = None
+    source_role: Literal["main", "fallback"] | None = None
     started_at: datetime | None = None
     updated_at: datetime
 
@@ -96,6 +97,8 @@ class HubStreamItem(BaseModel):
     id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_.-]+$")
     enabled: bool = True
     priority: bool = False
+    fallback_enabled: bool = False
+    fallback_url: str | None = Field(default=None, max_length=2_048)
     seconds: int = Field(default=20, ge=0, le=86_400)
     url: str = Field(min_length=8, max_length=2_048)
 
@@ -103,6 +106,21 @@ class HubStreamItem(BaseModel):
     @classmethod
     def validate_url(cls, value: str) -> str:
         return validate_stream_url(value)
+
+    @field_validator("fallback_url", mode="before")
+    @classmethod
+    def validate_fallback_url(cls, value: str | None) -> str | None:
+        if value is not None and not isinstance(value, str):
+            raise ValueError("fallback URL must be a string")
+        return validate_stream_url(value) if value and value.strip() else None
+
+    @model_validator(mode="after")
+    def validate_fallback(self) -> "HubStreamItem":
+        if self.fallback_enabled and not self.fallback_url:
+            raise ValueError("fallback URL is required when fallback is enabled")
+        if self.fallback_enabled and self.fallback_url == self.url:
+            raise ValueError("fallback URL must differ from the main URL")
+        return self
 
 
 class HubAudioSettings(BaseModel):
@@ -262,6 +280,7 @@ class DeviceRecord(BaseModel):
     player_status: str
     current_stream_id: str | None = None
     current_stream_url: str | None = None
+    current_source_role: Literal["main", "fallback"] | None = None
     config_revision: int
     desired_revision: int | None = None
     config_sync_status: str | None = None

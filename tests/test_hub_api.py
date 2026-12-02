@@ -124,6 +124,41 @@ def test_audio_config_round_trip(tmp_path) -> None:
         assert saved.json()["audio"] == result.json()["audio"]
 
 
+def test_fallback_config_and_playing_source_round_trip(tmp_path) -> None:
+    client, _ = make_client(tmp_path)
+    device = {"Authorization": f"Bearer {DEVICE_TOKEN}"}
+    data = payload()
+    data['agent_version'] = '0.1.11'
+    data['status']['player']['source_role'] = 'fallback'
+    data['status']['player']['url'] = 'rtmp://backup/live/one'
+    with client:
+        assert client.post('/api/v1/devices/heartbeat', headers=device, json=data).status_code == 200
+        record = client.get('/api/v1/devices', headers=ADMIN).json()[0]
+        assert record['current_source_role'] == 'fallback'
+        assert record['current_stream_url'] == 'rtmp://backup/live/one'
+        client.post('/api/v1/devices/odroid-test-001/approve', headers=ADMIN)
+        draft = {'streams': [{'id': 'salon-1', 'url': 'rtmp://primary/live/one',
+                              'fallback_enabled': True, 'fallback_url': 'rtmp://backup/live/one'}]}
+        result = client.put('/api/v1/devices/odroid-test-001/config', headers=ADMIN, json=draft)
+        assert result.status_code == 200
+        desired = client.post('/api/v1/devices/heartbeat', headers=device, json=data).json()['desired_config']
+        assert desired['streams'][0]['fallback_enabled']
+        assert desired['streams'][0]['fallback_url'] == 'rtmp://backup/live/one'
+        draft['streams'][0]['fallback_url'] = draft['streams'][0]['url']
+        assert client.put('/api/v1/devices/odroid-test-001/config', headers=ADMIN, json=draft).status_code == 422
+
+
+def test_fallback_cannot_silently_enable_on_legacy_agent(tmp_path) -> None:
+    client, _ = make_client(tmp_path)
+    with client:
+        client.post('/api/v1/devices/heartbeat', headers={'Authorization': f'Bearer {DEVICE_TOKEN}'}, json=payload())
+        client.post('/api/v1/devices/odroid-test-001/approve', headers=ADMIN)
+        result = client.put('/api/v1/devices/odroid-test-001/config', headers=ADMIN, json={
+            'streams': [{'id': 'one', 'url': 'rtmp://primary/live', 'fallback_enabled': True,
+                         'fallback_url': 'rtmp://backup/live'}]})
+        assert result.status_code == 409
+
+
 def test_device_can_be_approved_and_next_heartbeat_reports_approval(tmp_path) -> None:
     client, _ = make_client(tmp_path)
     admin = ADMIN

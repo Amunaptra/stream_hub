@@ -19,6 +19,8 @@ const start = source.indexOf('function streamRow(');
 const end = source.indexOf('\nfunction renderDrawer()', start);
 class Element {
   constructor() { this.children = []; }
+  setAttribute(name, value) { this[name] = value; }
+  focus() { this.focused = true; }
   append(...items) { for (const item of items) { item.parent = this; this.children.push(item); } }
   prepend(item) { item.parent = this; this.children.unshift(item); }
   closest(name) { return this.className === name.slice(1) ? this : this.parent?.closest(name); }
@@ -50,6 +52,16 @@ second.checked = false;
 second.onchange();
 assert.equal(first.checked, false);
 assert.equal(second.checked, false);
+const fallback = playlist.querySelectorAll('.stream-fallback-enabled')[0];
+const address = playlist.querySelectorAll('.stream-fallback-url')[0];
+assert.equal(address.hidden, true);
+fallback.checked = true; fallback.onchange();
+assert.equal(address.hidden, false);
+assert.equal(address.focused, true);
+address.value = 'rtmp://backup/live';
+fallback.checked = false; fallback.onchange();
+assert.equal(address.hidden, true);
+assert.equal(address.value, 'rtmp://backup/live');
 console.log('priority UI selection passed');
 '''
     root = Path(__file__).resolve().parents[1]

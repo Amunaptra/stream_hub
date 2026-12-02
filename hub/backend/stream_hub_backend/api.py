@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 import time
 from contextlib import asynccontextmanager
@@ -332,6 +333,11 @@ def create_app(settings: HubSettings) -> FastAPI:
     )
     def set_config(device_id: str, draft: HubPlaylistDraft) -> HubPlaylistConfig:
         try:
+            if any(stream.fallback_enabled for stream in draft.streams):
+                device = database.get(device_id, settings.offline_after_seconds)
+                version = re.match(r"^(\d+)\.(\d+)\.(\d+)", device.agent_version)
+                if not version or tuple(map(int, version.groups())) < (0, 1, 11):
+                    raise HTTPException(status_code=409, detail="Fallback için önce cihazı v0.1.11 veya üstüne güncelleyin")
             return database.set_desired_config(device_id, draft)
         except DeviceNotFoundError as exc:
             raise HTTPException(status_code=404, detail="device not found") from exc

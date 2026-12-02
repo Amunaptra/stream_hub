@@ -97,6 +97,9 @@ input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(62,230,1
 .playlist { display: grid; gap: 7px; }
 .stream-row { display: grid; grid-template-columns: 24px 100px 65px minmax(180px,1fr) 92px 120px 38px; gap: 7px; align-items: center; }
 .priority-choice { display: flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+.fallback-editor { grid-column: 2 / -1; display: flex; gap: 10px; align-items: center; margin-bottom: 5px; }
+.fallback-editor .stream-fallback-url { flex: 1; min-width: 0; }
+.fallback-editor [hidden] { display: none; }
 .stream-row input[type="checkbox"] { width: 18px; }
 .stream-row .remove { padding: 9px; color: var(--danger); }
 .stream-health { display: grid; justify-items: start; gap: 3px; }
@@ -142,6 +145,7 @@ input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(62,230,1
   .stream-row { grid-template-columns: 30px 1fr 75px 36px; }
   .stream-row .stream-url { grid-column: 2 / -1; grid-row: 2; }
   .stream-row .priority-choice { grid-column: 2; grid-row: 3; }
+  .stream-row .fallback-editor { grid-column: 2 / -1; grid-row: 5; flex-wrap: wrap; }
   .stream-row .remove { grid-column: 4; grid-row: 1; }
   .stream-health { grid-column: 2 / -1; }
   .drawer { padding: 18px 14px; }

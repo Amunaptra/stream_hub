@@ -442,6 +442,7 @@ function renderDeviceList() {
     const statusCell = el("td"); statusCell.append(device.online ? badge("Online", "ok") : badge("Offline", "bad"));
     if (!device.approved) statusCell.append(document.createTextNode(" "), badge("Onay bekliyor", "warn"));
     const stream = el("td", "stream-name", device.current_stream_id || "—");
+    if (device.current_source_role) stream.append(el("div", "", device.current_source_role === "fallback" ? "Yedek kaynak" : "Ana kaynak"));
     const health = el("td");
     const healthBad = device.disk_percent >= 90 || (device.temperature_c ?? 0) >= 80;
     health.append(badge(healthBad ? "Kritik" : `${device.disk_percent.toFixed(0)}% disk`, healthBad ? "bad" : "ok"));
@@ -514,7 +515,21 @@ function streamRow(stream = { id: "", enabled: true, seconds: 20, url: "" }, hea
   const seconds = document.createElement("input"); seconds.type = "number"; seconds.min = "0"; seconds.max = "86400"; seconds.value = stream.seconds; seconds.className = "stream-seconds";
   const url = document.createElement("input"); url.value = stream.url; url.placeholder = "http(s), rtmp(s), rtsp(s), udp veya rtp://239.x.x.x:port"; url.className = "stream-url"; url.autocomplete = "off"; url.spellcheck = false;
   const remove = el("button", "btn ghost remove", "×"); remove.title = "Yayını kaldır"; remove.onclick = () => row.remove();
-  row.append(enabled, id, seconds, url, priorityLabel, streamHealthView(stream, health), remove); return row;
+  const fallbackEditor = el("div", "fallback-editor");
+  const fallback = document.createElement("input"); fallback.type = "checkbox"; fallback.className = "stream-fallback-enabled"; fallback.checked = !!stream.fallback_enabled;
+  const fallbackLabel = el("label", "priority-choice", "Fallback"); fallbackLabel.prepend(fallback);
+  const fallbackUrl = document.createElement("input"); fallbackUrl.className = "stream-fallback-url"; fallbackUrl.value = stream.fallback_url || ""; fallbackUrl.placeholder = "Yedek yayın adresi"; fallbackUrl.autocomplete = "off"; fallbackUrl.spellcheck = false; fallbackUrl.hidden = !fallback.checked;
+  fallbackUrl.title = "Ana adres kesilirse bu adres kullanılır. Ana adres kararlı geri geldiğinde otomatik dönülür.";
+  const suggestions = document.createElement("datalist"); suggestions.id = `fallback-${Date.now()}-${Math.random().toString(36).slice(2)}`; fallbackUrl.setAttribute("list", suggestions.id);
+  fallbackUrl.onfocus = async () => {
+    try {
+      const items = await api("/api/v1/stream-library"); suggestions.replaceChildren();
+      items.forEach(item => { const option = document.createElement("option"); option.value = item.url; option.label = item.id; suggestions.append(option); });
+    } catch (e) { toast(`Kaynak havuzu okunamadı: ${e.message}`); }
+  };
+  fallback.onchange = () => { fallbackUrl.hidden = !fallback.checked; if (fallback.checked) fallbackUrl.focus(); };
+  fallbackEditor.append(fallbackLabel, fallbackUrl, suggestions);
+  row.append(enabled, id, seconds, url, priorityLabel, streamHealthView(stream, health), remove, fallbackEditor); return row;
 }
 
 function renderDrawer() {
@@ -597,6 +612,8 @@ function renderDrawer() {
       id: row.querySelector(".stream-id").value.trim(),
       enabled: row.querySelector(".stream-enabled").checked,
       priority: row.querySelector(".stream-priority").checked,
+      fallback_enabled: row.querySelector(".stream-fallback-enabled").checked,
+      fallback_url: row.querySelector(".stream-fallback-url").value.trim() || null,
       seconds: Number(row.querySelector(".stream-seconds").value),
       url: row.querySelector(".stream-url").value.trim(),
     })).filter(item => item.id || item.url);

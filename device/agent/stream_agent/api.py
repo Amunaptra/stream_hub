@@ -102,6 +102,7 @@ def create_app(
             capabilities=[
                 "playlist",
                 "priority-playback",
+                "stream-fallback",
                 "player-restart",
                 "reboot",
                 "stream-health",

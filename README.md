@@ -2,7 +2,7 @@
 
 Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın oynatıcılarını merkezi bir web panelinden keşfetmek, izlemek ve yönetmek için geliştirilen sistemdir.
 
-> **Durum: v0.1.10 — kabul edilmiş öncelikli yayın ve ses yönetimi**
+> **Durum: v0.1.11 — yayın bazlı fallback, öncelik ve ses yönetimi**
 >
 > Odroid C4, Ubuntu 22.04/aarch64 ve TrueNAS SCALE üzerinde gerçek cihazlarla
 > kurulum, golden-image klonlama, merkezi config, reboot ve yayın oynatma
@@ -14,6 +14,32 @@ Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın 
 > cihazlık filoda ve 42 kayıtlı yayın kaynağıyla doğrulandı.
 
 Sistem 15 Odroid cihazını merkezi olarak yönetmek üzere tasarlanmıştır. Cihazlar Hub olmasa da son geçerli oynatma listesiyle bağımsız çalışmaya devam eder.
+
+## v0.1.11 — yayın bazlı ana/yedek kaynak
+
+Her yayın satırında **Fallback** seçeneği ve açılan yedek adres alanı bulunur.
+Yedek adres alanındaki öneriler ortak kaynak havuzundan gelir. **Kaydet ve gönder**
+ile yalnız ilgili cihazın ayarı uygulanır. Varsayılan olarak fallback kapalıdır;
+eski listeler ve ses ayarları değişmez. Yedek adres ana adresten farklı olmalıdır.
+Fallback için cihaz agent'ı en az v0.1.11 olmalıdır. Hub daha eski cihaza bu
+özelliğin sessizce etkisiz kalacağı bir ayarı göndermek yerine güncelleme ister.
+
+Ana adres erişilemiyorsa veya oynatma durur/donarsa, sağlıklı yedek adres aynı
+yayın kimliğiyle oynatılır. Yedekteyken cihaz ana adresi arka planda kontrol eder;
+en az 15 saniyelik bekleme ve iki ardışık başarılı kontrolden sonra ana adrese
+döner. Kontroller tamamlandıktan sonra 5 saniye beklenir; ağ zaman aşımı da
+eklendiğinden geçişler anlık değildir ve kesintisiz geçiş garantisi verilmez.
+Ana/yedek geçişleri listedeki öğenin süre sayacını başlatmaz; kalan süre devam
+eder. İkisi de kullanılamıyorsa normal listedeki diğer yayına geçilir.
+
+Öncelikli yayının yedeği de önceliği korur ve süre sınırı olmadan oynar. İki
+kaynak da başarısızsa normal listeye dönülür. Hub kapalı olsa da cihaz son
+kaydedilmiş ana/yedek ayarıyla çalışır. Hub cihaz listesinde **Ana kaynak** /
+**Yedek kaynak** göstergesi, o anda gerçekten kullanılan adresi belirtir.
+Mevcut yayın sağlık rozeti ana adresin erişim/medya kontrolünü gösterir;
+yedekte oynatma bu rozeti ana adres için yeşile çevirmez.
+
+Siyah görüntü veya sabit resim için yeni bir arıza kuralı eklenmemiştir.
 
 ## v0.1.10 — öncelikli yayın, normal listeye dönüş ve USB ses politikası
 

@@ -738,6 +738,7 @@ class HubDatabase:
             player_status=row["player_status"],
             current_stream_id=row["current_stream_id"],
             current_stream_url=row["current_stream_url"],
+            current_source_role=json.loads(row["raw_status_json"]).get("player", {}).get("source_role"),
             config_revision=row["config_revision"],
             desired_revision=row["desired_revision"],
             config_sync_status=row["config_sync_status"],

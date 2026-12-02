@@ -152,12 +152,14 @@ def write_state(
     *,
     message: str | None = None,
     load_ms: int = 0,
+    source_role: str = "main",
 ) -> None:
     now = datetime.now(timezone.utc).isoformat()
     payload: dict[str, Any] = {
         "status": status,
         "stream_id": stream.id if stream else None,
         "url": stream.url if stream else None,
+        "source_role": source_role if stream else None,
         "started_at": now if stream and status == "playing" else None,
         "updated_at": now,
     }
@@ -326,6 +328,20 @@ class PersistentMpv:
         return bool(self.get_property("idle-active"))
 
 
+async def check_logical_source(stream: StreamItem) -> bool:
+    result = await asyncio.wait_for(
+        check_playlist(PlaylistConfig(streams=[stream])), timeout=12.0
+    )
+    if result and result[0].ok:
+        return True
+    if stream.fallback_enabled and stream.fallback_url:
+        backup = stream.model_copy(update={"url": stream.fallback_url, "fallback_enabled": False, "fallback_url": None})
+        result = await asyncio.wait_for(
+            check_playlist(PlaylistConfig(streams=[backup])), timeout=12.0
+        )
+    return bool(result and result[0].ok)
+
+
 class PriorityMonitor:
     """Probe only the nominated source, off the playback thread.
 
@@ -344,8 +360,8 @@ class PriorityMonitor:
         self._thread = threading.Thread(target=self._run, daemon=True, name="priority-health")
 
     @staticmethod
-    def key(stream: StreamItem | None) -> tuple[str, str] | None:
-        return (stream.id, stream.url) if stream else None
+    def key(stream: StreamItem | None) -> tuple[Any, ...] | None:
+        return (stream.id, stream.url, stream.fallback_enabled, stream.fallback_url) if stream else None
 
     def configure(self, streams: list[StreamItem]) -> None:
         target = next((s for s in streams if s.enabled and s.priority), None)
@@ -401,13 +417,8 @@ class PriorityMonitor:
             with self._lock:
                 target = self._target
             if target is not None:
-                async def probe() -> bool:
-                    result = await asyncio.wait_for(
-                        check_playlist(PlaylistConfig(streams=[target])), timeout=12.0
-                    )
-                    return bool(result and result[0].ok)
                 try:
-                    healthy = asyncio.run(probe())
+                    healthy = asyncio.run(check_logical_source(target))
                 except Exception:
                     healthy = False
                 self.observe(target, healthy)
@@ -483,6 +494,97 @@ def wait_for_stream_duration(
     return "stopped"
 
 
+def play_current_stream(
+    player: PersistentMpv,
+    stream: StreamItem,
+    seconds: int,
+    interrupt: Callable[[], bool],
+) -> str:
+    """Keep one logical playlist slot across main/fallback/failback transitions."""
+    role = "main"
+    failed: set[str] = set()
+    recovery: PriorityMonitor | None = None
+    deadline: float | None = None
+    main_recovered = False
+    try:
+        while not STOP_REQUESTED.is_set():
+            if interrupt():
+                return "priority-change"
+            if deadline is not None and time.monotonic() >= deadline:
+                return "duration"
+            url = stream.url if role == "main" else stream.fallback_url
+            if not url:
+                return "idle"
+            actual = stream.model_copy(update={"url": url, "fallback_enabled": False, "fallback_url": None})
+            if stream.fallback_enabled and not main_recovered and not source_is_reachable(url):
+                failed.add(role)
+                if role == "main" and "fallback" not in failed:
+                    role = "fallback"
+                    continue
+                return "idle"
+            main_recovered = False
+            if STOP_REQUESTED.is_set():
+                return "stopped"
+            if interrupt():
+                return "priority-change"
+            if deadline is not None and time.monotonic() >= deadline:
+                return "duration"
+            try:
+                load_ms = player.load(actual)
+            except Exception:
+                if role == "main" and stream.fallback_enabled and "fallback" not in failed:
+                    if should_restart_after_failure(player, "unavailable", priority_playback=True):
+                        player.restart()
+                    failed.add(role)
+                    role = "fallback"
+                    continue
+                if stream.fallback_enabled:
+                    return "unavailable"
+                raise
+            if deadline is None and seconds > 0:
+                deadline = time.monotonic() + seconds
+            if role == "fallback":
+                if recovery is None:
+                    recovery = PriorityMonitor()
+                    recovery.start()
+                # Recovery probes must test ONLY the main address, never its fallback.
+                recovery.configure([stream.model_copy(update={"priority": True, "fallback_enabled": False, "fallback_url": None})])
+                recovery.defer()
+            write_state("playing", actual, source_role=role, load_ms=load_ms,
+                        message="fallback playback" if role == "fallback" else "priority takeover" if stream.priority else "persistent mpv loadfile")
+            LOGGER.info("playing stream=%s source=%s seconds=%s load_ms=%s", stream.id, role, seconds, load_ms)
+
+            def source_changed() -> bool:
+                return interrupt() or bool(role == "fallback" and recovery and recovery.current())
+
+            remaining = max(0.0, deadline - time.monotonic()) if deadline is not None else 0
+            if deadline is not None and remaining <= 0:
+                return "duration"
+            # Preserve the old call shape and exact seconds for non-fallback streams.
+            duration = remaining if stream.fallback_enabled else seconds
+            result = wait_for_stream_duration(player, duration, source_changed)
+            if result == "priority-change" and not interrupt() and role == "fallback" and recovery and recovery.current():
+                role = "main"
+                main_recovered = True
+                failed.clear()
+                recovery.configure([])
+                LOGGER.info("main source recovered stream=%s", stream.id)
+                continue
+            if result in {"idle", "stalled", "unavailable"} and role == "main" and stream.fallback_enabled and "fallback" not in failed:
+                failed.add(role)
+                # Recover a genuinely dead MPV before trying the backup; a stopped
+                # source with a responsive MPV does not require a process restart.
+                if should_restart_after_failure(player, result, priority_playback=True):
+                    player.restart()
+                role = "fallback"
+                continue
+            return result
+        return "stopped"
+    finally:
+        if recovery is not None:
+            recovery.close()
+
+
 def should_restart_after_failure(
     player: PersistentMpv, result: str, *, priority_playback: bool
 ) -> bool:
@@ -550,14 +652,20 @@ def main() -> int:
             stream = override or enabled[playlist_index]
             idle_stopped = False
 
-            if override is None and not source_is_reachable(stream.url):
+            if override is None and not stream.fallback_enabled and not source_is_reachable(stream.url):
                 LOGGER.warning("stream skipped offline stream=%s", stream.id)
                 playlist_index = (playlist_index + 1) % len(enabled)
                 STOP_REQUESTED.wait(1)
                 continue
 
+            def priority_changed() -> bool:
+                active = priority.current()
+                return (priority.key(active) != priority.key(stream)) if override else active is not None
+
             try:
-                load_ms = player.load(stream)
+                playback_result = play_current_stream(
+                    player, stream, 0 if override else stream.seconds, priority_changed
+                )
             except Exception as exc:
                 LOGGER.error(
                     "mpv load failed stream=%s error=%s",
@@ -571,25 +679,6 @@ def main() -> int:
                 STOP_REQUESTED.wait(1)
                 continue
 
-            write_state(
-                "playing",
-                stream,
-                message="priority takeover" if override else "persistent mpv loadfile",
-                load_ms=load_ms,
-            )
-            LOGGER.info(
-                "playing stream=%s seconds=%s load_ms=%s",
-                stream.id,
-                stream.seconds,
-                load_ms,
-            )
-            def priority_changed() -> bool:
-                active = priority.current()
-                return (priority.key(active) != priority.key(stream)) if override else active is not None
-
-            playback_result = wait_for_stream_duration(
-                player, 0 if override else stream.seconds, priority_changed
-            )
             if override is None and playback_result != "priority-change" and enabled:
                 playlist_index = (playlist_index + 1) % len(enabled)
             if override is not None and playback_result in {"idle", "stalled", "unavailable"}:
