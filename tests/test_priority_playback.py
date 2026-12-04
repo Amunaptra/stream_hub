@@ -103,7 +103,7 @@ def test_priority_interrupts_finite_and_infinite_playback(seconds):
     assert PLAYER.wait_for_stream_duration(object(), seconds, lambda: True) == "priority-change"
 
 
-@pytest.mark.parametrize("priority_result", ["priority-change", "idle", "stalled", "unavailable"])
+@pytest.mark.parametrize("priority_result", ["probe-drop", "idle", "stalled", "unavailable"])
 def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatch, priority_result):
     PLAYER.STOP_REQUESTED.clear()
     normal = stream("normal", seconds=11).model_copy(update={"priority": False})
@@ -143,10 +143,12 @@ def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatc
             assert interrupt()
             return "priority-change"
         if len(durations) == 2:
-            if priority_result == "priority-change":
+            if priority_result == "probe-drop":
                 for _ in range(3):
                     monitor.observe(event, False)
-                assert interrupt()
+                assert not interrupt(), "side probe failure must not stop healthy priority playback"
+                PLAYER.STOP_REQUESTED.set()
+                return "stopped"
             return priority_result
         PLAYER.STOP_REQUESTED.set()
         return "stopped"
@@ -154,8 +156,8 @@ def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatc
     monkeypatch.setattr(PLAYER, "wait_for_stream_duration", wait)
     try:
         assert PLAYER.main() == 0
-        assert loads == ["normal", "event", "normal"]
-        assert durations == [11, 0, 11]
+        assert loads == (["normal", "event"] if priority_result == "probe-drop" else ["normal", "event", "normal"])
+        assert durations == ([11, 0] if priority_result == "probe-drop" else [11, 0, 11])
         assert config.model_dump_json() == original
     finally:
         PLAYER.STOP_REQUESTED.clear()

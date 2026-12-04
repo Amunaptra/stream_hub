@@ -181,7 +181,7 @@ def test_zero_duration_waits_until_mpv_becomes_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     player = PLAYER.PersistentMpv()
-    idle_values = iter([False, False, True])
+    idle_values = iter([False, False, True, True])
     positions = iter([1.0, 2.0])
     player.idle = types.MethodType(lambda _self: next(idle_values), player)
     player.get_property = types.MethodType(

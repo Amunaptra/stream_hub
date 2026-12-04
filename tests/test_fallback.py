@@ -178,11 +178,11 @@ def test_preemption_during_probe_does_not_load_stale_normal(rig, monkeypatch):
 ])
 def test_priority_health_includes_enabled_backup(monkeypatch, main_ok, backup_ok, enabled, expected, calls):
     seen = []
-    async def probe(config):
-        url = config.streams[0].url
+    async def probe(stream):
+        url = stream.url
         seen.append(url)
-        return [SimpleNamespace(ok=main_ok if url == MAIN else backup_ok)]
-    monkeypatch.setattr(P, 'check_playlist', probe)
+        return main_ok if url == MAIN else backup_ok
+    monkeypatch.setattr(P, 'probe_media_frames', probe)
     item = StreamItem(id='one', url=MAIN, fallback_enabled=enabled, fallback_url=BACKUP)
     assert asyncio.run(P.check_logical_source(item)) is expected
     assert len(seen) == calls

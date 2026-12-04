@@ -2,7 +2,7 @@
 
 Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın oynatıcılarını merkezi bir web panelinden keşfetmek, izlemek ve yönetmek için geliştirilen sistemdir.
 
-> **Durum: v0.1.11 — yayın bazlı fallback, öncelik ve ses yönetimi**
+> **Cihaz oynatıcısı: v0.1.12 — öncelikli yayın kararlılık düzeltmesi**
 >
 > Odroid C4, Ubuntu 22.04/aarch64 ve TrueNAS SCALE üzerinde gerçek cihazlarla
 > kurulum, golden-image klonlama, merkezi config, reboot ve yayın oynatma
@@ -14,6 +14,19 @@ Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın 
 > cihazlık filoda ve 42 kayıtlı yayın kaynağıyla doğrulandı.
 
 Sistem 15 Odroid cihazını merkezi olarak yönetmek üzere tasarlanmıştır. Cihazlar Hub olmasa da son geçerli oynatma listesiyle bağımsız çalışmaya devam eder.
+
+## v0.1.12 — öncelikli yayın kararlılığı
+
+MPV sorguları artık istek kimliğiyle eşleştirilir; araya giren olay bildirimleri
+yayın arızası sayılmaz. Tek seferlik IPC hatası veya idle örneği oynatma listesini
+yeniden başlatmaz; sürekli hata ve gerçekten durmuş oynatma için watchdog korunur.
+Yükleme başlangıcında kısa idle toleransı vardır.
+
+Önceliği devralma ve ana kaynağa geri dönme kontrolleri yalnız metadata değil,
+gerçek medya karesi çözüldüğünü doğrular. Öncelikli yayın oynarken arka plan
+probe'u başarısız olsa bile akış ilerliyorsa yayın bırakılmaz; gerçek durma/EOF
+ve fallback davranışı oynatıcı üzerinden izlenir. Sabit veya siyah görüntü için
+yeni bir arıza kuralı eklenmemiştir. Bu cihaz düzeltmesi Hub v0.1.11 ile uyumludur.
 
 ## v0.1.11 — yayın bazlı ana/yedek kaynak
 
