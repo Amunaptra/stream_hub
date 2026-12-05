@@ -1,0 +1,10 @@
+[Unit]
+Description=Stream Hub USB audio hardware unity level
+After=alsa-restore.service sound.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-usb-audio
+
+[Install]
+WantedBy=multi-user.target

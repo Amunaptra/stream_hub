@@ -1,0 +1,7 @@
+[Unit]
+Description=Stream Hub USB audio level for card %i
+After=alsa-restore.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-usb-audio %i
