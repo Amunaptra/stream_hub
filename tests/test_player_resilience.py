@@ -507,3 +507,59 @@ def test_stream_after_an_ended_source_plays_instead_of_stalling(frozen):
     assert state["pause"] is False
     assert P.wait_for_stream_duration(frozen.player, 20) == "duration"
 
+
+# --- the end of a source is noticed directly, not by the stall watchdog ------
+
+
+def clip_that_ends_at(frozen, end):
+    frozen.answers["time-pos"] = lambda now: min(now, end)
+    frozen.answers["eof-reached"] = lambda now: now >= end
+
+
+def test_ended_source_is_reported_without_waiting_for_the_stall_watchdog(frozen):
+    clip_that_ends_at(frozen, 7.0)
+
+    assert P.wait_for_stream_duration(frozen.player, 0) == "idle"
+    # One poll to see the end plus one short confirmation, not six seconds.
+    assert frozen.clock[0] <= 7.0 + 1.0 + 0.25
+
+
+def test_one_end_sample_alone_does_not_cut_the_slot(frozen):
+    frozen.answers["time-pos"] = lambda now: now
+    frozen.answers["eof-reached"] = lambda now: 3.0 <= now < 3.2
+
+    assert P.wait_for_stream_duration(frozen.player, 20) == "duration"
+    assert frozen.clock[0] >= 20
+
+
+def test_mpv_that_cannot_answer_the_end_question_still_uses_the_watchdog(frozen):
+    frozen.answers["eof-reached"] = RuntimeError("property unavailable")
+
+    assert P.wait_for_stream_duration(frozen.player, 0) == "stalled"
+    assert frozen.clock[0] == pytest.approx(6.0)
+
+
+def test_non_boolean_answer_is_not_taken_as_the_end(frozen):
+    frozen.answers["time-pos"] = lambda now: now
+    frozen.answers["eof-reached"] = "yes"
+
+    assert P.wait_for_stream_duration(frozen.player, 5) == "duration"
+
+
+def test_ended_main_moves_to_fallback_at_once_in_the_same_mpv(frozen, monkeypatch):
+    item = StreamItem(
+        id="one", url="rtmp://primary/live/one", seconds=60,
+        fallback_enabled=True, fallback_url="rtmp://backup/live/one",
+    )
+    restarts: list[float] = []
+    monkeypatch.setattr(frozen.player, "restart", lambda: restarts.append(frozen.clock[0]))
+    on_main = lambda: len(frozen.loads) == 1
+    frozen.answers["time-pos"] = lambda now: min(now, 7.0) if on_main() else now
+    frozen.answers["eof-reached"] = lambda now: on_main() and now >= 7.0
+
+    assert P.play_current_stream(frozen.player, item, 60, lambda: False) == "duration"
+
+    assert [url for _, url in frozen.loads] == [item.url, item.fallback_url]
+    assert frozen.loads[1][0] <= 8.5
+    assert restarts == []
+
