@@ -59,6 +59,7 @@ PLAYBACK_STALL_SECONDS = max(
     float(os.environ.get("STREAM_HUB_PLAYBACK_STALL_SECONDS", "6")),
 )
 PLAYBACK_PROGRESS_EPSILON = 0.02
+PLAYBACK_END_CONFIRM_SECONDS = 0.25
 STOP_REQUESTED = threading.Event()
 DEFAULT_BUFFER_SECONDS = max(
     0.25,
@@ -534,6 +535,7 @@ def wait_for_stream_duration(
     last_position, stalled_before = getattr(player, "progress", None) or (None, 0.0)
     last_progress_at = started_at - stalled_before
     idle_samples = 0
+    ended_samples = 0
 
     while not STOP_REQUESTED.is_set():
         if interrupt is not None and interrupt():
@@ -589,6 +591,18 @@ def wait_for_stream_duration(
                 last_position = position
                 last_progress_at = now
 
+        # --keep-open holds the last frame of a finished source, so mpv never
+        # goes idle. Ask for the end directly: waiting for the stall watchdog
+        # leaves that frame on screen for the whole stall threshold.
+        try:
+            ended = player.get_property("eof-reached") is True
+        except Exception:
+            ended = False
+        ended_samples = ended_samples + 1 if ended else 0
+        if ended_samples >= 2:
+            LOGGER.info("mpv reached the end of the source position=%s", position)
+            return "idle"
+
         stalled_for = now - last_progress_at
         if stalled_for >= PLAYBACK_STALL_SECONDS:
             if position_error is not None:
@@ -606,6 +620,9 @@ def wait_for_stream_duration(
             return "stalled"
 
         wait_seconds = PLAYBACK_POLL_SECONDS
+        if ended_samples:
+            # Confirm the end quickly; one sample alone is not trusted.
+            wait_seconds = min(wait_seconds, PLAYBACK_END_CONFIRM_SECONDS)
         if deadline is not None:
             wait_seconds = min(wait_seconds, max(0.0, deadline - now))
         STOP_REQUESTED.wait(wait_seconds)
