@@ -158,3 +158,14 @@ input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(62,230,1
 .issue-list { display: grid; gap: 6px; margin: 12px 0 4px; }
 .issue-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .issue-line small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.source-row { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 5px 12px; align-items: center; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); }
+.source-row small { grid-column: 1 / -1; color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.source-usage { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.command-actions select, .command-actions input { min-width: 0; }
+.command-actions select { color: var(--text); background: #08141d; border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; }
+.section-title { flex-wrap: wrap; }
+.section-title .actions { flex-wrap: wrap; justify-content: flex-end; }
+.section-title .actions .btn { white-space: nowrap; }
+.command-actions .command-note { flex: 1 1 160px; }
+.command-history { display: grid; gap: 6px; margin-top: 12px; }
+.section > small { display: block; color: var(--muted); font-size: 11px; margin-top: 8px; }

@@ -215,3 +215,87 @@ def evaluate_device(
         "streams_stale": counts["stale"],
         "streams": classified,
     }
+
+
+SOURCE_VERDICT_ORDER = {"down": 0, "partial": 1, "unknown": 2, "standby": 3, "ok": 4}
+
+
+def summarize_sources(devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The same probe results turned round: one entry per source address.
+
+    A source that fails on every device that uses it is a source problem. One
+    that fails on some devices and works on others points at those devices or
+    their part of the network.
+    """
+    sources: dict[str, dict[str, Any]] = {}
+    for device in devices:
+        states = {item["id"]: item for item in device.get("states", [])}
+        for stream in device.get("streams", []):
+            url = stream.get("url")
+            if not url or not stream.get("enabled", True):
+                continue
+            checked = states.get(stream.get("id"))
+            if not device.get("online"):
+                state = "offline"
+            elif checked is None or checked["state"] == "disabled":
+                state = "unknown"
+            else:
+                state = checked["state"]
+            playing = bool(
+                device.get("online")
+                and device.get("player_status") == "playing"
+                and device.get("current_stream_id") == stream.get("id")
+            )
+            entry = sources.setdefault(url, {"url": url, "ids": set(), "devices": []})
+            entry["ids"].add(str(stream.get("id")))
+            entry["devices"].append(
+                {
+                    "device_id": device.get("device_id"),
+                    "name": device.get("name"),
+                    "stream_id": stream.get("id"),
+                    "priority": bool(stream.get("priority")),
+                    "state": state,
+                    "age_seconds": checked["age_seconds"] if checked else None,
+                    "playing": playing,
+                    "on_fallback": playing and device.get("source_role") == "fallback",
+                }
+            )
+
+    result = []
+    for entry in sources.values():
+        counts = {name: 0 for name in ("ok", "failing", "standby", "stale", "unknown", "offline")}
+        for item in entry["devices"]:
+            counts[item["state"]] += 1
+        if counts["failing"] and counts["ok"]:
+            verdict = "partial"
+        elif counts["failing"]:
+            verdict = "down"
+        elif counts["ok"]:
+            verdict = "ok"
+        elif counts["standby"]:
+            verdict = "standby"
+        else:
+            verdict = "unknown"
+        entry["devices"].sort(
+            key=lambda item: (item["state"] != "failing", str(item["name"]).casefold())
+        )
+        result.append(
+            {
+                "url": entry["url"],
+                "ids": sorted(entry["ids"], key=str.casefold),
+                "verdict": verdict,
+                "device_count": len(entry["devices"]),
+                "playing_count": sum(1 for item in entry["devices"] if item["playing"]),
+                "counts": counts,
+                "devices": entry["devices"],
+            }
+        )
+    result.sort(
+        key=lambda item: (
+            SOURCE_VERDICT_ORDER[item["verdict"]],
+            -item["device_count"],
+            item["url"],
+        )
+    )
+    return result
+

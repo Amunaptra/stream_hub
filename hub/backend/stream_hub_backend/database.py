@@ -5,10 +5,10 @@ import json
 import secrets
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from .health import classify_streams, evaluate_device, parse_moment
+from .health import classify_streams, evaluate_device, parse_moment, summarize_sources
 from .models import (
     DeviceHealth,
     DeviceRecord,
@@ -18,6 +18,7 @@ from .models import (
     HubPlaylistConfig,
     HubPlaylistDraft,
     HubStreamHealthView,
+    SourceRecord,
     StreamLibraryDraft,
     StreamLibraryItem,
 )
@@ -56,6 +57,9 @@ def _streams_of(config_json: str | None) -> list[dict[str, object]]:
 
 
 class HubDatabase:
+    command_ttl_seconds = 600
+    hub_url_command_ttl_seconds = 86_400
+
     def __init__(self, path: Path):
         self.path = path
 
@@ -146,6 +150,8 @@ class HubDatabase:
             }
             if "command_payload" not in command_columns:
                 connection.execute("ALTER TABLE commands ADD COLUMN command_payload TEXT")
+            if "reason" not in command_columns:
+                connection.execute("ALTER TABLE commands ADD COLUMN reason TEXT")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS stream_health (
@@ -597,8 +603,54 @@ class HubDatabase:
                 ),
             )
 
+    def _command_ttl(self, command: str) -> timedelta:
+        seconds = (
+            self.hub_url_command_ttl_seconds
+            if command == "hub_url_change"
+            else self.command_ttl_seconds
+        )
+        return timedelta(seconds=seconds)
+
+    def _expire_commands(self, connection: sqlite3.Connection, device_id: str) -> None:
+        """Drop commands the device did not act on in time.
+
+        Measured on the Hub clock from the moment the operator gave the command.
+        Without this a reboot given to a switched-off device would run whenever
+        it is next powered on, weeks later.
+        """
+        now = datetime.now(timezone.utc)
+        rows = connection.execute(
+            """
+            SELECT command_id, command, status, created_at
+            FROM commands
+            WHERE device_id = ? AND status IN ('queued', 'delivered')
+            """,
+            (device_id,),
+        ).fetchall()
+        for row in rows:
+            created_at = datetime.fromisoformat(row["created_at"])
+            if now < created_at + self._command_ttl(row["command"]):
+                continue
+            message = (
+                "expired: the device never reported a result"
+                if row["status"] == "delivered"
+                else "expired: the device did not collect the command in time"
+            )
+            connection.execute(
+                """
+                UPDATE commands
+                SET status = 'expired', completed_at = ?, result_message = ?
+                WHERE command_id = ? AND status IN ('queued', 'delivered')
+                """,
+                (now.isoformat(), message, row["command_id"]),
+            )
+
     def enqueue_command(
-        self, device_id: str, command: str, hub_url: str | None = None
+        self,
+        device_id: str,
+        command: str,
+        hub_url: str | None = None,
+        reason: str | None = None,
     ) -> HubCommandRecord:
         now = datetime.now(timezone.utc)
         command_id = uuid.uuid4().hex
@@ -607,8 +659,9 @@ class HubDatabase:
             connection.execute(
                 """
                 INSERT INTO commands (
-                    command_id, device_id, command, command_payload, status, created_at
-                ) VALUES (?, ?, ?, ?, 'queued', ?)
+                    command_id, device_id, command, command_payload, status,
+                    created_at, reason
+                ) VALUES (?, ?, ?, ?, 'queued', ?, ?)
                 """,
                 (
                     command_id,
@@ -616,6 +669,7 @@ class HubDatabase:
                     command,
                     json.dumps({"hub_url": hub_url}) if hub_url else None,
                     now.isoformat(),
+                    reason,
                 ),
             )
         return HubCommandRecord(
@@ -625,11 +679,15 @@ class HubDatabase:
             hub_url=hub_url,
             status="queued",
             created_at=now,
+            reason=reason,
+            expires_at=now + self._command_ttl(command),
+            age_seconds=0.0,
         )
 
     def deliver_commands(self, device_id: str) -> list[HubCommand]:
         delivered_at = datetime.now(timezone.utc).isoformat()
         with self.connect() as connection:
+            self._expire_commands(connection, device_id)
             rows = connection.execute(
                 """
                 SELECT command_id, command, command_payload, created_at
@@ -676,13 +734,15 @@ class HubDatabase:
             if cursor.rowcount == 0:
                 raise DeviceNotFoundError(command_id)
 
-    def list_commands(self, device_id: str) -> list[HubCommandRecord]:
+    def list_commands(self, device_id: str, limit: int = 200) -> list[HubCommandRecord]:
         with self.connect() as connection:
             self.require_approved(device_id, connection)
+            self._expire_commands(connection, device_id)
             rows = connection.execute(
-                "SELECT * FROM commands WHERE device_id = ? ORDER BY created_at DESC",
-                (device_id,),
+                "SELECT * FROM commands WHERE device_id = ? ORDER BY created_at DESC LIMIT ?",
+                (device_id, limit),
             ).fetchall()
+        now = datetime.now(timezone.utc)
         return [
             HubCommandRecord(
                 command_id=row["command_id"],
@@ -690,6 +750,12 @@ class HubDatabase:
                 command=row["command"],
                 hub_url=(json.loads(row["command_payload"]).get("hub_url") if row["command_payload"] else None),
                 status=row["status"],
+                reason=row["reason"],
+                expires_at=datetime.fromisoformat(row["created_at"])
+                + self._command_ttl(row["command"]),
+                age_seconds=round(
+                    (now - datetime.fromisoformat(row["created_at"])).total_seconds(), 1
+                ),
                 created_at=datetime.fromisoformat(row["created_at"]),
                 delivered_at=datetime.fromisoformat(row["delivered_at"])
                 if row["delivered_at"]
@@ -785,6 +851,38 @@ class HubDatabase:
             self._record(row, offline_after_seconds, checks.get(row["device_id"], []))
             for row in rows
         ]
+
+    def sources(self, offline_after_seconds: int) -> list[SourceRecord]:
+        with self.connect() as connection:
+            rows = connection.execute(
+                self._DEVICE_QUERY + " WHERE d.approved = 1"
+            ).fetchall()
+            checks = self._checks(connection)
+        now = datetime.now(timezone.utc)
+        devices = []
+        for row in rows:
+            since = (now - datetime.fromisoformat(row["last_seen"])).total_seconds()
+            status = json.loads(row["raw_status_json"])
+            player = status.get("player") or {}
+            streams = _streams_of(row["reported_config_json"])
+            devices.append(
+                {
+                    "device_id": row["device_id"],
+                    "name": row["display_name"] or row["hostname"],
+                    "online": since <= offline_after_seconds,
+                    "player_status": row["player_status"],
+                    "current_stream_id": row["current_stream_id"],
+                    "source_role": player.get("source_role"),
+                    "streams": streams,
+                    "states": classify_streams(
+                        streams=streams,
+                        checks=checks.get(row["device_id"], []),
+                        reported_at=parse_moment(status.get("timestamp")),
+                        seconds_since_heartbeat=since,
+                    ),
+                }
+            )
+        return [SourceRecord.model_validate(item) for item in summarize_sources(devices)]
 
     @staticmethod
     def _record(

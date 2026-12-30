@@ -40,6 +40,7 @@ from .models import (
     HubPlaylistConfig,
     HubPlaylistDraft,
     HubStreamHealthView,
+    SourceRecord,
     HubUrlMigrationRequest,
     StreamLibraryDraft,
     StreamLibraryDeleteRequest,
@@ -83,6 +84,8 @@ def create_app(settings: HubSettings) -> FastAPI:
     app = FastAPI(title="Stream Hub", version=__version__, lifespan=lifespan)
     app.state.settings = settings
     app.state.database = database
+    database.command_ttl_seconds = settings.command_ttl_seconds
+    database.hub_url_command_ttl_seconds = settings.hub_url_command_ttl_seconds
 
     def make_session(username: str) -> str:
         _, session_secret = database.admin_session_identity()
@@ -281,6 +284,14 @@ def create_app(settings: HubSettings) -> FastAPI:
         return database.list(settings.offline_after_seconds)
 
     @app.get(
+        "/api/v1/sources",
+        response_model=list[SourceRecord],
+        dependencies=admin,
+    )
+    def sources() -> list[SourceRecord]:
+        return database.sources(settings.offline_after_seconds)
+
+    @app.get(
         "/api/v1/devices/{device_id}",
         response_model=DeviceRecord,
         dependencies=admin,
@@ -382,7 +393,9 @@ def create_app(settings: HubSettings) -> FastAPI:
         device_id: str, request: HubCommandRequest
     ) -> HubCommandRecord:
         try:
-            return database.enqueue_command(device_id, request.command, request.hub_url)
+            return database.enqueue_command(
+                device_id, request.command, request.hub_url, request.reason
+            )
         except DeviceNotFoundError as exc:
             raise HTTPException(status_code=404, detail="device not found") from exc
         except PermissionError as exc:
