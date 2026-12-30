@@ -236,6 +236,10 @@ class PersistentMpv:
         self._request_ids = itertools.count(1)
         # Address handed to the last successful loadfile, None when unknown.
         self.current_url: str | None = None
+        # Watchdog memory of that playback: (last position, seconds it has been
+        # observed without moving). It outlives a slot so that a reused slot
+        # cannot reset the stall timer.
+        self.progress: tuple[float | None, float] | None = None
         # Audio settings that could not be honoured at startup, None otherwise.
         self.pending_audio: AudioSettings | None = None
 
@@ -243,6 +247,7 @@ class PersistentMpv:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         MPV_SOCKET.unlink(missing_ok=True)
         self.current_url = None
+        self.progress = None
         audio = load_playlist().audio
         command = [item for item in MPV_COMMAND if item != "--no-audio"]
         try:
@@ -278,6 +283,7 @@ class PersistentMpv:
         process = self.process
         self.process = None
         self.current_url = None
+        self.progress = None
         if process is None or process.poll() is not None:
             MPV_SOCKET.unlink(missing_ok=True)
             return
@@ -362,6 +368,7 @@ class PersistentMpv:
             else DEFAULT_BUFFER_SECONDS
         )
         self.current_url = None
+        self.progress = None
         self.send(["set_property", "cache-secs", buffer_seconds])
         self.send(["set_property", "demuxer-readahead-secs", buffer_seconds])
         self.send(["loadfile", stream.url, "replace"])
@@ -371,6 +378,7 @@ class PersistentMpv:
 
     def unload(self) -> None:
         self.current_url = None
+        self.progress = None
         self.send(["stop"])
 
     def idle(self) -> bool:
@@ -515,14 +523,19 @@ def wait_for_stream_duration(
 ) -> str:
     started_at = time.monotonic()
     deadline = started_at + seconds if seconds > 0 else None
-    last_progress_at = started_at
-    last_position: float | None = None
+    # A slot that continues the same playback inherits its watchdog history.
+    # Starting fresh every slot would let a frozen stream survive forever when
+    # the slot is shorter than the stall threshold. Only time spent watching
+    # counts: the gap between two slots is not held against the stream.
+    last_position, stalled_before = getattr(player, "progress", None) or (None, 0.0)
+    last_progress_at = started_at - stalled_before
     idle_samples = 0
 
     while not STOP_REQUESTED.is_set():
         if interrupt is not None and interrupt():
             return "priority-change"
         now = time.monotonic()
+        player.progress = (last_position, now - last_progress_at)
         if deadline is not None and now >= deadline:
             return "duration"
 

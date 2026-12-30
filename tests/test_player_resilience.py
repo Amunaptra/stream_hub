@@ -375,3 +375,108 @@ def test_current_address_follows_load_unload_and_failures(monkeypatch):
         player.load(TWO)
     # After a failed switch nothing is assumed about what mpv shows.
     assert player.current_url is None
+
+
+# --- reused slots keep the stall watchdog's history (found by Codex review) ---
+
+
+@pytest.fixture
+def frozen(monkeypatch):
+    """Real wrapper and real watchdog on a fake clock; mpv shows one frozen frame."""
+    clock = [0.0]
+    monkeypatch.setattr(P.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        P.STOP_REQUESTED, "wait",
+        lambda seconds=None: clock.__setitem__(0, clock[0] + (seconds or 0)) or False,
+    )
+    monkeypatch.setattr(P, "PLAYBACK_STALL_SECONDS", 6.0)
+    monkeypatch.setattr(P, "PLAYBACK_POLL_SECONDS", 1.0)
+    monkeypatch.setattr(P, "write_state", lambda *a, **k: None)
+    monkeypatch.setattr(P, "source_is_reachable", lambda url: True)
+    monkeypatch.setattr(
+        P, "PriorityMonitor",
+        lambda: SimpleNamespace(
+            start=lambda: None, configure=lambda streams: None, defer=lambda: None,
+            current=lambda: None, close=lambda: None,
+        ),
+    )
+    player = P.PersistentMpv()
+    loads: list[tuple[float, str]] = []
+    answers = {"idle-active": False, "eof-reached": False, "time-pos": 12.0}
+
+    def send(command, timeout=3):
+        if command[0] == "loadfile":
+            loads.append((round(clock[0], 1), command[1]))
+
+    def get_property(name, timeout=3):
+        value = answers[name]
+        if isinstance(value, Exception):
+            raise value
+        return value(clock[0]) if callable(value) else value
+
+    player.send = send
+    player.get_property = get_property
+    return SimpleNamespace(player=player, clock=clock, loads=loads, answers=answers)
+
+
+@pytest.mark.parametrize("slot", [2, 5, 10])
+def test_frozen_main_reaches_fallback_however_short_the_slot(frozen, slot):
+    item = StreamItem(
+        id="one", url="rtmp://primary/live/one", seconds=slot,
+        fallback_enabled=True, fallback_url="rtmp://backup/live/one",
+    )
+
+    while frozen.clock[0] < 30 and len(frozen.loads) < 2:
+        P.play_current_stream(frozen.player, item, slot, lambda: False)
+
+    assert [url for _, url in frozen.loads] == [item.url, item.fallback_url]
+    # One stall threshold after the first frame, not one per slot.
+    assert frozen.loads[1][0] <= 7.0
+
+
+def test_frozen_stream_without_fallback_is_reported_across_short_slots(frozen):
+    item = ONE.model_copy(update={"seconds": 4})
+
+    results = [P.play_current_stream(frozen.player, item, 4, lambda: False) for _ in range(2)]
+
+    assert results == ["duration", "stalled"]
+    assert frozen.clock[0] <= 7.0
+    assert len(frozen.loads) == 1
+
+
+def test_moving_stream_survives_any_number_of_short_reused_slots(frozen):
+    frozen.answers["time-pos"] = lambda now: 100.0 + now
+    item = ONE.model_copy(update={"seconds": 2})
+
+    results = [P.play_current_stream(frozen.player, item, 2, lambda: False) for _ in range(20)]
+
+    assert results == ["duration"] * 20
+    assert len(frozen.loads) == 1
+
+
+def test_a_new_load_starts_the_watchdog_from_scratch(frozen):
+    assert P.wait_for_stream_duration(frozen.player, 4) == "duration"
+    assert frozen.player.progress == (12.0, pytest.approx(4.0))
+
+    frozen.player.load(TWO)
+
+    assert frozen.player.progress is None
+    assert P.wait_for_stream_duration(frozen.player, 4) == "duration"
+
+
+def test_time_between_slots_is_not_counted_as_stalled(frozen):
+    assert P.wait_for_stream_duration(frozen.player, 4) == "duration"
+    frozen.clock[0] += 60  # e.g. a slow probe of another address between slots
+    failures = [RuntimeError("mpv property failed: property unavailable")]
+
+    def flaky_idle():
+        if failures:
+            raise failures.pop()
+        return False
+
+    frozen.player.idle = flaky_idle
+    frozen.answers["time-pos"] = lambda now: 100.0 + now
+
+    # One transient IPC error right after the gap must not abandon the slot.
+    assert P.wait_for_stream_duration(frozen.player, 3) == "duration"
+
