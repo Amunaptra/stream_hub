@@ -11,3 +11,5 @@ TimeoutStartSec=600
 # Runs however the update ended. If it was killed or crashed half way, the
 # previous release is put back now instead of at the next boot.
 ExecStopPost=/usr/bin/python3 /usr/local/sbin/stream-hub-update recover --restart
+# Room for two restart attempts, each followed by a check that the services run.
+TimeoutStopSec=420

@@ -153,7 +153,7 @@ def atomic_state(payload: dict[str, Any]) -> None:
 # file otherwise changes only on a transition, so a player that stopped moving
 # would keep saying "playing" for ever.
 _LAST_STATE: dict[str, Any] = {}
-_PROGRESS: dict[str, Any] = {"count": 0, "position": None, "reported": 0.0}
+_PROGRESS: dict[str, Any] = {"count": 0, "moved": False, "reported": 0.0}
 
 
 def progress_snapshot(position: float | None = None, stalled_for: float = 0.0) -> dict[str, Any]:
@@ -165,16 +165,21 @@ def progress_snapshot(position: float | None = None, stalled_for: float = 0.0) -
     }
 
 
-def report_progress(position: float | None, stalled_for: float) -> None:
-    """Refresh the state file while a source plays. Never disturbs playback."""
+def report_progress(position: float | None, stalled_for: float, moved: bool) -> None:
+    """Refresh the state file while a source plays. Never disturbs playback.
+
+    `moved` is true only when the position changed against an earlier reading
+    of the same source. The counter rises once per report in which that was
+    seen, so a first reading or a change of source never counts as movement.
+    """
+    _PROGRESS["moved"] = _PROGRESS["moved"] or moved
     now = time.monotonic()
     if now - _PROGRESS["reported"] < PROGRESS_REPORT_SECONDS or not _LAST_STATE:
         return
     _PROGRESS["reported"] = now
-    previous = _PROGRESS["position"]
-    if position is not None and (previous is None or position != previous):
+    if _PROGRESS["moved"]:
         _PROGRESS["count"] += 1
-    _PROGRESS["position"] = position
+        _PROGRESS["moved"] = False
     try:
         atomic_state({**_LAST_STATE, "progress": progress_snapshot(position, stalled_for)})
     except Exception as exc:
@@ -206,8 +211,8 @@ def write_state(
         }
     _LAST_STATE.clear()
     _LAST_STATE.update(payload)
-    _PROGRESS["position"] = None
-    _PROGRESS["reported"] = time.monotonic()
+    # Movement seen under the previous state says nothing about this one.
+    _PROGRESS["moved"] = False
     atomic_state({**payload, "progress": progress_snapshot()})
 
 
@@ -573,13 +578,15 @@ def wait_for_stream_duration(
     last_progress_at = started_at - stalled_before
     idle_samples = 0
     ended_samples = 0
+    moved = False
 
     while not STOP_REQUESTED.is_set():
         if interrupt is not None and interrupt():
             return "priority-change"
         now = time.monotonic()
         player.progress = (last_position, now - last_progress_at)
-        report_progress(last_position, now - last_progress_at)
+        report_progress(last_position, now - last_progress_at, moved)
+        moved = False
         if deadline is not None and now >= deadline:
             return "duration"
 
@@ -620,12 +627,11 @@ def wait_for_stream_duration(
 
         now = time.monotonic()
         if position is not None:
-            progressed = (
-                last_position is None
-                or position > last_position + PLAYBACK_PROGRESS_EPSILON
+            moved = last_position is not None and (
+                position > last_position + PLAYBACK_PROGRESS_EPSILON
                 or position < last_position - 1.0
             )
-            if progressed:
+            if moved or last_position is None:
                 last_position = position
                 last_progress_at = now
 

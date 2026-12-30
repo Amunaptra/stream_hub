@@ -99,10 +99,16 @@ class Device:
 class FakeSystem:
     """Scripted device behaviour, keyed by the release that is installed."""
 
-    def __init__(self, device: Device, behaviour: dict[str, str] | None = None, playing_before: bool = True):
+    def __init__(self, device: Device, behaviour: dict[str, str] | None = None, before="playing",
+                 restart_failures: int = 0):
         self.device = device
         self.behaviour = behaviour or {}
-        self.playing_before = playing_before
+        # What the old player reports while it is watched: one status, or a
+        # list that is walked through sample by sample (the last one repeats).
+        self.before = list(before) if isinstance(before, list) else [before]
+        self.restart_failures = restart_failures
+        self.restart_attempts = 0
+        self.checked: list[Path] = []
         self.restarts = 0
         self.now = 0.0
         self.progress = 500
@@ -115,13 +121,19 @@ class FakeSystem:
 
     def syntax_error(self, files):
         assert files and all(path.suffix == ".py" for path in files)
-        assert not any("installer" in path.parts for path in files)
+        self.checked = list(files)
         return self.syntax
 
     def player_state(self):
-        return {"status": "playing" if self.playing_before else "reconnecting"}
+        status = self.before.pop(0) if len(self.before) > 1 else self.before[0]
+        if status == "stale-playing":
+            return {"status": "playing", "updated_at": "2020-01-01T00:00:00+00:00"}
+        return {"status": status, "updated_at": datetime.now(timezone.utc).isoformat()}
 
     def restart_services(self):
+        self.restart_attempts += 1
+        if self.restart_attempts <= self.restart_failures:
+            raise updater.UpdateError("services did not restart: simulated")
         self.restarts += 1
         self.progress = 0
 
@@ -232,11 +244,139 @@ def test_report_says_when_even_the_old_release_does_not_come_back(tmp_path) -> N
 def test_device_with_nothing_to_play_is_judged_on_liveness(tmp_path) -> None:
     device = Device(tmp_path)
     device.request(release("0.1.15"), "0.1.15")
-    system = FakeSystem(device, playing_before=False)
+    system = FakeSystem(device, before="idle")
 
     ok, _ = updater.apply(device.paths, system)
 
     assert ok and set(system.needs) == {False}
+
+
+@pytest.mark.parametrize("status", ["reconnecting", "starting", "config-error", "player-missing", "stopped",
+                                    "stale-playing", None])
+def test_device_that_is_not_playing_is_not_updated_at_all(tmp_path, status) -> None:
+    """Otherwise a release that never plays would pass: nothing could be asked of it."""
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": "frozen"}, before=status)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "refused: device is not playing" in message and "send it again" in message
+    assert system.restarts == 0 and system.needs == []
+    assert device.version() == "0.1.14"
+    assert {k: v for k, v in snapshot(device.paths.install_root).items() if not k.startswith("update/")} == \
+        {k: v for k, v in before.items() if not k.startswith("update/")}
+    assert not device.paths.state_file.exists()
+
+
+def test_player_between_two_sources_is_still_a_playing_device(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": "frozen"}, before=["reconnecting", "starting", "playing"])
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert set(system.needs) == {True}, "a moment of not playing must not switch the playback check off"
+    assert not ok and "playback position is not advancing" in message and device.version() == "0.1.14"
+
+
+def test_every_python_file_of_the_release_is_parsed_first_the_next_updater_too(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    updater.apply(device.paths, system)
+
+    assert any(path.as_posix().endswith(UPDATER_FILE) for path in system.checked)
+    assert any(path.name == "stream_player.py" for path in system.checked)
+
+
+def test_failure_before_anything_was_replaced_does_not_darken_the_screen(tmp_path, monkeypatch) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    def no_space(*_args, **_kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(updater.shutil, "copytree", no_space)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "failed before any restart" in message and "still on 0.1.14" in message
+    assert system.restarts == 0 and system.restart_attempts == 0
+    assert {k: v for k, v in snapshot(device.paths.install_root).items() if not k.startswith("update/")} == \
+        {k: v for k, v in before.items() if not k.startswith("update/")}
+    assert not device.paths.state_file.exists()
+
+
+def test_failure_half_way_through_the_swap_is_put_back_without_a_restart(tmp_path, monkeypatch) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+    real_swap = updater.swap_in
+    calls = []
+
+    def failing_swap(target, replacement):
+        calls.append(target)
+        if len(calls) == 2:
+            raise OSError("Input/output error")
+        real_swap(target, replacement)
+
+    monkeypatch.setattr(updater, "swap_in", failing_swap)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "failed before any restart" in message
+    assert system.restart_attempts == 0 and device.version() == "0.1.14"
+    after = {k: v for k, v in snapshot(device.paths.install_root).items() if not k.startswith("update/")}
+    assert after == {k: v for k, v in before.items() if not k.startswith("update/")}
+    assert not list(tmp_path.rglob("*.update-*"))
+
+
+def test_rollback_whose_restart_fails_is_not_forgotten(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    # Restart 1 brings the new release up, it does not play; restart 2 (rollback) fails.
+    system = FakeSystem(device, {"0.1.15": "down"}, restart_failures=0)
+    real_restart = system.restart_services
+
+    def restart():
+        if system.restart_attempts == 1:
+            system.restart_attempts += 1
+            raise updater.UpdateError("services did not restart: simulated")
+        real_restart()
+
+    system.restart_services = restart
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "0.1.14 is back on disk" in message and "restart is being repeated" in message
+    assert device.version() == "0.1.14"
+    assert json.loads(device.paths.state_file.read_text())["phase"] == "restart-pending"
+
+    done, outcome = updater.recover_running(device.paths, system)
+
+    assert done and "services restarted" in outcome
+    assert not device.paths.state_file.exists()
+    assert device.result()["ok"] is False and "0.1.15 failed" in device.result()["message"]
+
+
+def test_new_update_is_not_started_on_top_of_an_unfinished_cleanup(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    updater.save_state(device.paths, "restart-pending", command_id="cmd-old", from_version="0.1.14",
+                       to_version="0.1.15", targets=[])
+    system = FakeSystem(device, restart_failures=99)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "an earlier update is not cleaned up" in message
+    assert device.version() == "0.1.14" and system.restarts == 0
+    assert device.paths.state_file.exists(), "the owed restart is still on record"
 
 
 def test_stale_counter_from_the_replaced_player_is_not_mistaken_for_a_freeze() -> None:
@@ -441,11 +581,76 @@ def test_update_that_died_while_the_device_stayed_up_is_undone_at_once(tmp_path)
     assert device.version() == "0.1.15"
     system = FakeSystem(device)
 
-    outcome = updater.recover_running(device.paths, system)
+    done, outcome = updater.recover_running(device.paths, system)
 
-    assert "undone" in outcome and system.restarts == 1
+    assert done and "undone" in outcome and "services restarted" in outcome and system.restarts == 1
     assert snapshot(device.paths.install_root) == before
     assert device.result()["ok"] is False
+
+
+def test_recovery_whose_restart_fails_keeps_its_record_and_is_repeated(tmp_path) -> None:
+    """Putting the files back is half the job: the services still run the undone release."""
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+
+    class Killed(FakeSystem):
+        def sample(self, need_playback):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        updater.apply(device.paths, Killed(device))
+    failing = FakeSystem(device, restart_failures=99)
+
+    done, outcome = updater.recover_running(device.paths, failing)
+
+    assert not done and "services are not back" in outcome
+    assert failing.restart_attempts == updater.RESTART_ATTEMPTS
+    assert device.version() == "0.1.14", "the files are back all the same"
+    assert json.loads(device.paths.state_file.read_text())["phase"] == "restart-pending"
+    assert device.result()["ok"] is False
+
+    working = FakeSystem(device)
+    done, outcome = updater.recover_running(device.paths, working)
+
+    assert done and "services restarted" in outcome and working.restarts == 1
+    assert not device.paths.state_file.exists()
+    assert updater.recover_running(device.paths, working) == (True, "nothing to recover")
+    assert working.restarts == 1
+
+
+def test_restart_that_succeeds_but_leaves_the_services_down_is_repeated(tmp_path) -> None:
+    device = Device(tmp_path)
+    updater.save_state(device.paths, "restart-pending", command_id="cmd-1", targets=[])
+    system = FakeSystem(device, {"0.1.14": "crashing"})
+
+    done, outcome = updater.recover_running(device.paths, system)
+
+    assert not done and system.restarts == updater.RESTART_ATTEMPTS
+    assert device.paths.state_file.exists()
+
+
+def test_owed_restart_is_settled_by_a_reboot(tmp_path) -> None:
+    device = Device(tmp_path)
+    updater.save_state(device.paths, "restart-pending", command_id="cmd-1", targets=[])
+
+    assert "boot starts it" in updater.recover(device.paths)
+    assert not device.paths.state_file.exists()
+
+
+def test_update_stopped_before_any_file_changed_needs_no_restart(tmp_path) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    targets = [str(device.paths.install_root / "device")]
+    updater.save_state(device.paths, "installing", command_id="cmd-1", from_version="0.1.14",
+                       to_version="0.1.15", targets=targets)
+    system = FakeSystem(device)
+
+    done, outcome = updater.recover_running(device.paths, system)
+
+    assert done and "nothing was replaced yet" in outcome and system.restart_attempts == 0
+    assert not device.paths.state_file.exists()
+    assert {k: v for k, v in snapshot(device.paths.install_root).items() if not k.startswith("update/")} == \
+        {k: v for k, v in before.items() if not k.startswith("update/")}
 
 
 def test_cleanup_after_a_finished_update_restarts_nothing(tmp_path) -> None:
@@ -454,9 +659,9 @@ def test_cleanup_after_a_finished_update_restarts_nothing(tmp_path) -> None:
     updater.apply(device.paths, FakeSystem(device))
     system = FakeSystem(device)
 
-    outcome = updater.recover_running(device.paths, system)
+    done, outcome = updater.recover_running(device.paths, system)
 
-    assert outcome == "nothing to recover" and system.restarts == 0
+    assert done and outcome == "nothing to recover" and system.restarts == 0
     assert device.version() == "0.1.15" and device.result()["ok"] is True
 
 
