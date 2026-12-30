@@ -173,6 +173,7 @@ def test_stream_switch_sets_protocol_buffer_and_uses_existing_mpv(
         ["set_property", "cache-secs", expected_buffer],
         ["set_property", "demuxer-readahead-secs", expected_buffer],
         ["loadfile", stream.url, "replace"],
+        ["set_property", "pause", False],
     ]
     assert elapsed >= 0
 

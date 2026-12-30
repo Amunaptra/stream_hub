@@ -372,6 +372,10 @@ class PersistentMpv:
         self.send(["set_property", "cache-secs", buffer_seconds])
         self.send(["set_property", "demuxer-readahead-secs", buffer_seconds])
         self.send(["loadfile", stream.url, "replace"])
+        # --keep-open pauses mpv when a source ends, and the pause outlives
+        # loadfile: without this the next stream sits on its first frame until
+        # the stall watchdog restarts mpv.
+        self.send(["set_property", "pause", False])
         self.current_url = stream.url
         STOP_REQUESTED.wait(0.3)
         return int((time.monotonic() - started) * 1000)

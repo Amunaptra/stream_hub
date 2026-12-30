@@ -480,3 +480,30 @@ def test_time_between_slots_is_not_counted_as_stalled(frozen):
     # One transient IPC error right after the gap must not abandon the slot.
     assert P.wait_for_stream_duration(frozen.player, 3) == "duration"
 
+
+# --- a source that ended leaves mpv paused (found by Codex on the pilot) -----
+
+
+def test_stream_after_an_ended_source_plays_instead_of_stalling(frozen):
+    """Model of mpv --keep-open: EOF sets pause, and loadfile does not clear it."""
+    state = {"pause": True, "loaded_at": None}  # the previous source just ended
+
+    def send(command, timeout=3):
+        if command[0] == "loadfile":
+            state["loaded_at"] = frozen.clock[0]
+        elif command[:2] == ["set_property", "pause"]:
+            state["pause"] = command[2]
+
+    def get_property(name, timeout=3):
+        if name == "time-pos":
+            return 0.0 if state["pause"] else frozen.clock[0] - state["loaded_at"]
+        return {"idle-active": False, "eof-reached": False, "pause": state["pause"]}[name]
+
+    frozen.player.send = send
+    frozen.player.get_property = get_property
+
+    frozen.player.load(ONE)
+
+    assert state["pause"] is False
+    assert P.wait_for_stream_duration(frozen.player, 20) == "duration"
+
