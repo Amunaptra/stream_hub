@@ -177,13 +177,31 @@ def test_request_the_updater_never_answered_is_given_up(tmp_path) -> None:
     rig.beat()
     request_file = rig.settings.update_dir / "request.json"
     request = json.loads(request_file.read_text())
-    request["requested_at"] = time.time() - 1_000
+    request["requested_at"] = time.time() - 2_000
     request_file.write_text(json.dumps(request))
 
     rig.beat()
 
     assert rig.results == [{"ok": False, "message": "update did not finish on the device"}]
     assert rig.inbox == []
+
+
+def test_second_update_waits_for_the_one_under_way(tmp_path) -> None:
+    rig = Rig(tmp_path)
+    rig.beat()
+    first = json.loads((rig.settings.update_dir / "request.json").read_text())
+    rig.command = {**rig.command, "command_id": "cmd-second"}
+
+    rig.beat()
+
+    assert json.loads((rig.settings.update_dir / "request.json").read_text()) == first
+    assert len(rig.downloads) == 1 and rig.controller.update_starts == 1 and rig.results == []
+
+    rig.updater_finishes(True, "updated", command_id="cmd-update")
+    rig.beat()
+
+    assert json.loads((rig.settings.update_dir / "request.json").read_text())["command_id"] == "cmd-second"
+    assert rig.controller.update_starts == 2
 
 
 def test_other_commands_in_the_same_heartbeat_still_run(tmp_path) -> None:

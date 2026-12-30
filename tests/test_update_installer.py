@@ -78,11 +78,14 @@ def test_update_service_runs_only_on_request_and_has_time_to_roll_back() -> None
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     restart = 90  # the longest one `systemctl restart` of both services may take
-    assert timeout >= (module.OBSERVE_SECONDS + restart + module.VERIFY_TIMEOUT_SECONDS
-                       + restart + module.ROLLBACK_VERIFY_SECONDS + 60)
+    cleanup = module.RECOVER_VERIFY_SECONDS + module.RESTART_ATTEMPTS * (restart + module.RECOVER_VERIFY_SECONDS)
+    assert timeout >= (cleanup + module.OBSERVE_SECONDS + restart + module.VERIFY_TIMEOUT_SECONDS
+                       + restart + module.ROLLBACK_VERIFY_SECONDS + 150)
     stop = int(next(line for line in unit.splitlines() if line.startswith("TimeoutStopSec=")).split("=")[1])
-    assert stop >= module.RESTART_ATTEMPTS * (restart + module.RECOVER_VERIFY_SECONDS) + 60, \
-        "the cleanup after a killed update must not be killed itself"
+    assert stop >= cleanup + 30, "the cleanup after a killed update must not be killed itself"
+    from stream_agent.update import STALE_REQUEST_SECONDS
+
+    assert timeout + stop < STALE_REQUEST_SECONDS < 1_800, "the agent must not give up on a working updater"
 
 
 def test_full_install_sets_up_remote_update() -> None:

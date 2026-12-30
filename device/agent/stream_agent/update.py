@@ -17,9 +17,9 @@ from .system import SystemController
 
 LOGGER = logging.getLogger("stream-agent.update")
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024
-# The root updater verifies for a few minutes at most. A request older than
-# this has no updater behind it any more.
-STALE_REQUEST_SECONDS = 900.0
+# A request older than this has no updater behind it any more. Longer than the updater can take with its rollback and the cleanup after
+# it, shorter than the Hub keeps the command.
+STALE_REQUEST_SECONDS = 1500.0
 
 
 class UpdateClient:
@@ -122,6 +122,16 @@ class UpdateClient:
                 return None
             self._clear()
             return False, "update did not finish on the device"
+
+        if request and self._finished(str(request.get("command_id"))) is None:
+            # The updater still works on another command. It would not see a
+            # second request, and its files must not be replaced under it.
+            try:
+                age = time.time() - float(request.get("requested_at", 0))
+            except (TypeError, ValueError):
+                age = STALE_REQUEST_SECONDS
+            if 0 <= age < STALE_REQUEST_SECONDS:
+                return None
 
         if spec.version == __version__:
             return True, f"already on {spec.version}"

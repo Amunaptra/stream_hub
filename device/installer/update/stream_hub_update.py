@@ -11,6 +11,8 @@ asking the agent that was just replaced.
     recover --restart  after the update service stops: the same, and restart
                        the services if a release had to be put back
 
+    check              print a line and exit; proves that a new updater starts
+
 Standard library only. Must run on the device's system Python (3.10).
 """
 from __future__ import annotations
@@ -34,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 UPDATER_VERSION = 1
+CHECK_ANSWER = "stream-hub-update "
 MIN_VERSION = (0, 1, 14)  # older releases have no progress counter to verify against
 MAX_PACKAGE_BYTES = 32 * 1024 * 1024
 MAX_UNPACKED_BYTES = 64 * 1024 * 1024
@@ -48,6 +51,10 @@ UPDATER_IN_PACKAGE = "device/installer/update/stream_hub_update.py"
 UNDO_PHASES = ("installing", "verifying", "rolling-back")
 RESTART_PENDING = "restart-pending"
 NOTHING_TO_PLAY = ("idle",)
+# What a device is asked to show after a restart.
+PLAYING = "playing"   # playback that moves
+IDLE = "idle"         # nothing to play, and a player that keeps saying so
+ALIVE = "alive"       # services and agent up; used when only a restart is being confirmed
 OBSERVE_SECONDS = 30
 RESTART_ATTEMPTS = 2
 RECOVER_VERIFY_SECONDS = 60
@@ -59,6 +66,8 @@ ROLLBACK_VERIFY_SECONDS = 90.0
 SAMPLE_SECONDS = 3.0
 STATE_FRESH_SECONDS = 20.0
 REQUIRED_PROGRESS = 2
+# Room for both releases, the state files and the logs written meanwhile.
+MIN_FREE_BYTES = 200 * 1024 * 1024
 
 
 class UpdateError(Exception):
@@ -123,13 +132,18 @@ def aware(moment: datetime) -> datetime:
 
 
 def state_age(state: dict[str, Any]) -> float:
-    """Seconds since the player last wrote its state; infinite when unreadable."""
+    """Seconds since the player last wrote its state; infinite when that is unknown.
+
+    A time in the future means the clock was set back since, so the report's
+    age cannot be told. It must not count as fresh.
+    """
     progress = state.get("progress") if isinstance(state.get("progress"), dict) else {}
     try:
         reported = aware(datetime.fromisoformat(str(progress.get("at") or state.get("updated_at"))))
     except (TypeError, ValueError):
         return float("inf")
-    return (datetime.now(timezone.utc) - reported).total_seconds()
+    age = (datetime.now(timezone.utc) - reported).total_seconds()
+    return age if age >= -2.0 else float("inf")
 
 
 def parse_version(text: str) -> tuple[int, int, int]:
@@ -149,6 +163,16 @@ def atomic_json(path: Path, payload: dict[str, Any], mode: int) -> None:
         os.fsync(handle.fileno())
     os.chmod(temporary, mode)
     os.replace(temporary, path)
+    try:  # make the rename itself durable; not available on every platform
+        directory = os.open(path.parent, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(directory)
+    except OSError:
+        pass
+    finally:
+        os.close(directory)
 
 
 def read_json(path: Path) -> dict[str, Any] | None:
@@ -312,13 +336,21 @@ class System:
         return (result.stdout or result.stderr or "syntax check failed").strip()[-200:]
 
     def restart_services(self) -> None:
+        if self._run(["systemctl", "is-system-running"], timeout=15).stdout.strip() == "stopping":
+            raise UpdateError("the device is shutting down")
+        # A release that kept crashing may have used up the start limit,
+        # and systemd would then refuse to start the good one too.
+        self._run(["systemctl", "reset-failed", *SERVICES], timeout=15)
         self.restarted_at = datetime.now(timezone.utc)
         result = self._run(["systemctl", "restart", *SERVICES], timeout=90)
         if result.returncode:
             raise UpdateError(f"services did not restart: {(result.stderr or result.stdout).strip()[-200:]}")
 
     def service_problem(self) -> tuple[str | None, int]:
+        # Always count both units: a sum that sometimes leaves one out would
+        # look like a jump in restarts when that unit comes back.
         restarts = 0
+        problem = None
         for unit in SERVICES:
             shown = self._run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "NRestarts"], timeout=15)
             values = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
@@ -326,9 +358,19 @@ class System:
                 restarts += int(values.get("NRestarts", "0"))
             except ValueError:
                 pass
-            if values.get("ActiveState") != "active":
-                return f"{unit} is {values.get('ActiveState', 'unknown')}", restarts
-        return None, restarts
+            if problem is None and values.get("ActiveState") != "active":
+                problem = f"{unit} is {values.get('ActiveState', 'unknown')}"
+        return problem, restarts
+
+    def updater_runs(self, candidate: Path) -> bool:
+        """The next updater must at least start, or the device could never update or recover again."""
+        checked = self._run([sys.executable, "-I", str(candidate), "check"], timeout=30)
+        return checked.returncode == 0 and checked.stdout.startswith(CHECK_ANSWER)
+
+    def flush(self) -> None:
+        """Have everything written so far on disk before the record says it is there."""
+        if hasattr(os, "sync"):
+            os.sync()
 
     def agent_healthy(self) -> bool:
         try:
@@ -364,7 +406,7 @@ class System:
     def player_state(self) -> dict[str, Any]:
         return read_json(self.paths.runtime / "player-state.json") or {}
 
-    def sample(self, need_playback: bool) -> Sample:
+    def sample(self, expect: str) -> Sample:
         problem, restarts = self.service_problem()
         if problem:
             return Sample(problem, restarts)
@@ -383,13 +425,20 @@ class System:
         if self.restarted_at is not None and written < self.restarted_at:
             return Sample("player has not reported since the restart", restarts, status=status)
         count = progress.get("count") if isinstance(progress.get("count"), int) else None
-        if need_playback:
+        if expect == PLAYING:
             if status != "playing":
                 return Sample(f"player is not playing (status={status})", restarts, count, status)
             if age > STATE_FRESH_SECONDS:
                 return Sample("player stopped reporting progress", restarts, count, status)
             if not self.mpv_responds():
                 return Sample("mpv does not answer on its control socket", restarts, count, status)
+        elif expect == IDLE:
+            # An idle player rewrites its state every second. One that wrote
+            # once after the restart and then hung must not pass.
+            if status not in (*NOTHING_TO_PLAY, "playing"):
+                return Sample(f"player is neither idle nor playing (status={status})", restarts, count, status)
+            if age > STATE_FRESH_SECONDS:
+                return Sample("player stopped reporting", restarts, count, status)
         return Sample(None, restarts, count, status)
 
 
@@ -435,10 +484,10 @@ def restore(targets: list[Path]) -> list[str]:
     restored = []
     for target in targets:
         kept = old_name(target)
-        if not kept.exists():
-            continue
         failed = target.with_name(target.name + ".update-failed")
         remove(failed)
+        if not kept.exists():
+            continue
         if target.exists():
             os.rename(target, failed)
         os.rename(kept, target)
@@ -466,19 +515,21 @@ def keep_previous(paths: Paths, targets: list[Path]) -> None:
         os.rename(collecting, paths.previous)
 
 
-def wait_until_healthy(system: System, need_playback: bool, timeout: float) -> tuple[bool, str]:
-    """Watch the restarted device. True once it has held up long enough."""
+def wait_until_healthy(system: System, expect: str, timeout: float) -> tuple[bool, str]:
+    """Watch the device. True once it has shown what is expected for long enough."""
     started = system.clock()
     first_restarts: int | None = None
     first_progress: int | None = None
     reason = "no sample taken"
     while True:
         elapsed = system.clock() - started
-        sample = system.sample(need_playback)
+        sample = system.sample(expect)
         if first_restarts is None:
             first_restarts = sample.restarts
         if sample.restarts - first_restarts >= 2:
             return False, "a service keeps restarting"
+        # An idle device that was given something to play must show it, too.
+        need_playback = expect == PLAYING or (expect == IDLE and sample.status == "playing")
         if sample.problem is None:
             if sample.progress is not None and (first_progress is None or sample.progress < first_progress):
                 first_progress = sample.progress
@@ -516,37 +567,58 @@ def changed_system_files(previous_device: Path, new_device: Path) -> list[str]:
     return changed
 
 
-def install_updater(paths: Paths) -> bool:
-    """Take the updater that came with the committed release, if it differs."""
+def install_updater(paths: Paths, system: System) -> str:
+    """Take the updater that came with the committed release. Returns a note for the result."""
     shipped = paths.install_root / UPDATER_IN_PACKAGE
+    temporary = paths.updater.with_name(f".{paths.updater.name}.new")
     try:
         new = shipped.read_bytes()
         if paths.updater.exists() and paths.updater.read_bytes() == new:
-            return False
-        temporary = paths.updater.with_name(f".{paths.updater.name}.new")
-        temporary.write_bytes(new)
+            return ""
+        with open(temporary, "wb") as handle:
+            handle.write(new)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.chmod(temporary, 0o755)
+        if not system.updater_runs(temporary):
+            remove(temporary)
+            return "; updater NOT replaced: the new one does not start"
         os.replace(temporary, paths.updater)
-        return True
-    except OSError:
-        return False
+        return "; updater replaced"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"; updater NOT replaced: {type(exc).__name__}"
 
 
-def undo(paths: Paths, state: dict[str, Any]) -> str:
-    """Put the previous release back on disk and say so. Services are not touched."""
+def finish_commit(paths: Paths, state: dict[str, Any]) -> str:
+    """Close a run whose release was already found good. Never undoes it."""
+    problem = ""
+    try:
+        keep_previous(paths, [Path(item) for item in state.get("targets", [])])
+    except OSError as exc:
+        # Only the spare copy is affected; what runs is the verified release.
+        problem = f"; previous release was not kept: {type(exc).__name__}"
+    return problem
+
+
+def undo(paths: Paths, state: dict[str, Any], ending: str) -> tuple[bool, str]:
+    """Put the previous release back on disk and say so. Services are not touched.
+
+    Returns whether any file had to be put back, and what was done.
+    """
     targets = [Path(item) for item in state.get("targets", [])]
     restored = restore(targets)
     for target in targets:
         remove(target.with_name(target.name + ".update-new"))
+    failure = f"update to {state.get('to_version')} was interrupted"
+    if not restored and state.get("phase") == "installing":
+        ending = "was not touched"
     if state.get("command_id"):
         save_result(
-            paths, str(state["command_id"]), False,
-            f"update to {state.get('to_version')} was interrupted; "
-            f"device is back on {state.get('from_version')}",
+            paths, str(state["command_id"]), False, f"{failure}; {state.get('from_version')} {ending}",
             from_version=state.get("from_version"), to_version=state.get("to_version"),
         )
     remove(paths.staging)
-    return f"interrupted update undone ({', '.join(restored) or 'nothing was replaced yet'})"
+    return bool(restored), f"interrupted update undone ({', '.join(restored) or 'nothing was replaced yet'})"
 
 
 def recover(paths: Paths) -> str:
@@ -560,12 +632,27 @@ def recover(paths: Paths) -> str:
         return "nothing to recover"
     phase = state.get("phase")
     if phase == "committed":
-        keep_previous(paths, [Path(item) for item in state.get("targets", [])])
-        outcome = "commit completed"
+        problem = finish_commit(paths, state)
+        reported = (read_json(paths.result_file) or {}).get("command_id") == state.get("command_id")
+        if state.get("command_id") and not reported:
+            # The run was cut short after its decision; the panel still waits.
+            save_result(
+                paths, str(state["command_id"]), True,
+                f"{state.get('success') or 'updated'}{problem}; interrupted while finishing, updater not checked",
+                from_version=state.get("from_version"), to_version=state.get("to_version"),
+            )
+        outcome = f"commit completed{problem}"
     elif phase in UNDO_PHASES:
-        outcome = undo(paths, state)
+        _, outcome = undo(paths, state, "was put back before the services started")
     elif phase == RESTART_PENDING:
         outcome = "previous release was already back; this boot starts it"
+        if state.get("command_id"):
+            save_result(
+                paths, str(state["command_id"]), False,
+                f"{state.get('failure') or 'update failed'}; {state.get('from_version')} is back, "
+                "the device was restarted",
+                from_version=state.get("from_version"), to_version=state.get("to_version"),
+            )
     else:
         outcome = f"no action for phase {phase}"
     remove(paths.staging)
@@ -577,55 +664,106 @@ def recover_running(paths: Paths, system: System) -> tuple[bool, str]:
     """Finish or undo an interrupted run while the device stays up.
 
     Putting files back is not enough here: the services still run whatever
-    they loaded. The record of the run is kept until they have been restarted
-    and seen running, so a restart that fails is tried again by the next run
-    instead of being forgotten.
+    they loaded. The record of the run is kept until the services have been
+    seen running the release that is on disk, so a rollback that did not come
+    up is tried again by the next run instead of being forgotten.
     """
     state = read_json(paths.state_file) or {}
     phase = state.get("phase")
     if phase not in UNDO_PHASES and phase != RESTART_PENDING:
         return True, recover(paths)
-    outcome = "service restart was still owed"
+    outcome = "an earlier rollback was not confirmed"
+    restart_done = bool(state.get("restart_done"))
     if phase in UNDO_PHASES:
-        outcome = undo(paths, state)
-        if phase == "installing" and "nothing was replaced" in outcome:
+        put_back, outcome = undo(paths, state, "is back on disk; its services are being restarted")
+        if phase == "installing" and not put_back:
             # No file changed, so the running services are still the right ones.
             remove(paths.state_file)
             return True, outcome
-        save_state(paths, RESTART_PENDING)
-    detail = "not tried"
-    for _ in range(RESTART_ATTEMPTS):
+        restart_done = False
+        save_state(paths, RESTART_PENDING, restart_done=False,
+                   failure=f"update to {state.get('to_version')} was interrupted", note=None)
+    state = read_json(paths.state_file) or state
+
+    def answer(ending: str) -> None:
+        if state.get("command_id"):
+            save_result(
+                paths, str(state["command_id"]), False,
+                f"{state.get('failure') or 'update failed'}; {state.get('from_version')} {ending}",
+                from_version=state.get("from_version"), to_version=state.get("to_version"),
+            )
+
+    # A restart that was already made is checked first; restarting again
+    # would only darken the screen once more. Only a report the player wrote
+    # after that restart counts, as it would straight after a restart.
+    if restart_done:
         try:
-            system.restart_services()
-            running, detail = wait_until_healthy(system, False, RECOVER_VERIFY_SECONDS)
+            system.restarted_at = aware(datetime.fromisoformat(str(state.get("restarted_at"))))
+        except (TypeError, ValueError):
+            restart_done = False
+    detail = "not checked"
+    for restart in ([] if not restart_done else [False]) + [True] * RESTART_ATTEMPTS:
+        try:
+            if restart:
+                system.restart_services()
+            running, detail = wait_until_healthy(system, ALIVE, RECOVER_VERIFY_SECONDS)
         except (UpdateError, OSError, subprocess.SubprocessError) as exc:
             running, detail = False, str(exc) or type(exc).__name__
         if running:
+            note = f" ({state['note']})" if state.get("note") else ""
+            answer(f"is back and its services run{note}")
             remove(paths.state_file)
-            return True, f"{outcome}; services restarted"
+            return True, f"{outcome}; services run"
+    answer(f"is back on disk but its services are not running: {detail}")
     return False, f"{outcome}; services are not back: {detail}"
 
 
-def expect_playback(system: System) -> bool:
-    """Decide, before anything is touched, what the device must do again.
+def expectation(system: System) -> str:
+    """Decide, before anything is touched, what the device must show again.
 
-    A device is only updated when the result can be checked: it is playing
-    now, or it has nothing to play. One look is not enough, a player between
-    two sources is briefly not "playing".
+    A device is only updated when the result can be checked afterwards: its
+    picture is moving now, or it has nothing to play and its player keeps
+    saying so. The evidence must be fresh, a state file outlives a dead
+    player, and it must be movement, not the word "playing": a device whose
+    picture stands still would fail the check after the update for a reason
+    the update did not cause.
+
+    The watch ends as soon as movement is seen. It lasts up to OBSERVE_SECONDS
+    so that a player caught between two sources is not turned away.
     """
     started = system.clock()
+    first_count: int | None = None
+    claimed = False
+    reports = set()
     while True:
         state = system.player_state()
         status = state.get("status")
-        if status == "playing" and state_age(state) <= STATE_FRESH_SECONDS:
-            return True
+        fresh = state_age(state) <= STATE_FRESH_SECONDS
+        progress = state.get("progress") if isinstance(state.get("progress"), dict) else {}
+        count = progress.get("count") if isinstance(progress.get("count"), int) else None
+        if status == "playing" and fresh and count is not None:
+            claimed = True
+            if first_count is None or count < first_count:
+                first_count = count
+            elif count > first_count:
+                return PLAYING
+        if status in NOTHING_TO_PLAY:
+            reports.add(state.get("updated_at"))
         if system.clock() - started >= OBSERVE_SECONDS:
             break
         system.sleep(SAMPLE_SECONDS)
-    if status in NOTHING_TO_PLAY:
-        return False
+    # An idle player rewrites its state every second. Seeing that happen is
+    # better evidence than a time stamp, which depends on the device clock.
+    if status in NOTHING_TO_PLAY and fresh and len(reports) > 1:
+        return IDLE
+    if claimed and status == "playing" and fresh:
+        said = "it reports playing but the position does not move"
+    elif fresh:
+        said = f"status={status}"
+    else:
+        said = f"its last report, status={status}, is old"
     raise UpdateError(
-        f"device is not playing (status={status}), so the update could not be verified; "
+        f"device is not playing ({said}), so the update could not be verified; "
         "send it again when the device plays"
     )
 
@@ -646,6 +784,12 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         return ok, message
 
     if not clean:
+        # The cleanup that runs after this one reports under the record's
+        # command. That must be the one the panel is waiting for now.
+        save_state(
+            paths, RESTART_PENDING, command_id=request.command_id, to_version=request.version,
+            failure=f"update to {request.version} refused: an earlier update is not cleaned up",
+        )
         return answer(False, f"update to {request.version} refused: an earlier update is not cleaned up ({leftover})")
 
     try:
@@ -668,19 +812,23 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         if problem:
             raise UpdateError(f"release does not parse on this device: {problem}")
         agent_dir = system.agent_package_dir()
-        need_playback = expect_playback(system)
+        targets = [paths.install_root / "device", paths.install_root / "pyproject.toml", agent_dir]
+        for target in targets:
+            # Left by a commit that could not set it aside. With no record of
+            # a run it is not a way back, and an undo must never bring it in.
+            remove(old_name(target))
+            if old_name(target).exists():
+                raise UpdateError(f"{old_name(target).name} cannot be removed")
+        if shutil.disk_usage(paths.install_root).free < MIN_FREE_BYTES:
+            raise UpdateError("not enough free disk space for an update that can be undone")
+        expect = expectation(system)
     except UpdateError as exc:
         return finish(False, f"update to {request.version} refused: {exc}")
-    except OSError as exc:
+    except Exception as exc:  # nothing was touched yet; the panel must get an answer
         return finish(False, f"update to {request.version} refused: {type(exc).__name__}")
 
     agent_new = agent_dir.with_name(agent_dir.name + ".update-new")
-    replacements = [
-        (paths.install_root / "device", paths.staging / "device"),
-        (paths.install_root / "pyproject.toml", paths.staging / "pyproject.toml"),
-        (agent_dir, agent_new),
-    ]
-    targets = [target for target, _ in replacements]
+    replacements = list(zip(targets, (paths.staging / "device", paths.staging / "pyproject.toml", agent_new)))
     restarted = False
     try:
         remove(agent_new)
@@ -689,23 +837,27 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
             paths, "installing", command_id=request.command_id, from_version=from_version,
             to_version=request.version, targets=[str(target) for target in targets], started_at=utc_now(),
         )
+        system.flush()
         for target, replacement in replacements:
             swap_in(target, replacement)
         save_state(paths, "verifying")
         restarted = True
         system.restart_services()
-        healthy, detail = wait_until_healthy(system, need_playback, VERIFY_TIMEOUT_SECONDS)
-    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+        healthy, detail = wait_until_healthy(system, expect, VERIFY_TIMEOUT_SECONDS)
+    except Exception as exc:
         healthy, detail = False, str(exc) or type(exc).__name__
 
     if healthy:
-        changed = changed_system_files(old_name(targets[0]), targets[0])
-        notes = f"; system files not installed: {', '.join(changed[:6])}" if changed else ""
-        save_state(paths, "committed")
-        keep_previous(paths, targets)
-        if install_updater(paths):
-            notes += "; updater replaced"
-        return finish(True, f"updated {from_version} -> {request.version}; {detail}{notes}")
+        success = f"updated {from_version} -> {request.version}; {detail}"
+        try:
+            changed = changed_system_files(old_name(targets[0]), targets[0])
+            success += f"; system files not installed: {', '.join(changed[:6])}" if changed else ""
+        except OSError as exc:
+            success += f"; system files were not compared: {type(exc).__name__}"
+        system.flush()
+        save_state(paths, "committed", success=success)
+        success += finish_commit(paths, {"targets": targets})
+        return finish(True, success + install_updater(paths, system))
 
     if not restarted:
         # The services were never restarted, so they still run the release
@@ -714,26 +866,31 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         remove(agent_new)
         return finish(False, f"update to {request.version} failed before any restart: {detail}; still on {from_version}")
 
+    failure = f"update to {request.version} failed: {detail}"
     save_state(paths, "rolling-back")
     restore(targets)
     remove(agent_new)
-    save_state(paths, RESTART_PENDING)
+    # From here the record is only removed once the old release has been
+    # seen running. Until then the run that follows this one takes over.
+    save_state(paths, RESTART_PENDING, restart_done=False, failure=failure, note=None)
+    rollback_restart = utc_now()
     try:
         system.restart_services()
     except (UpdateError, OSError, subprocess.SubprocessError) as exc:
-        # The record stays. The run that follows this one restarts the
-        # services again and only then clears it.
         return answer(
             False,
-            f"update to {request.version} failed: {detail}; {from_version} is back on disk, "
-            f"the service restart is being repeated ({str(exc) or type(exc).__name__})",
+            f"{failure}; {from_version} is back on disk, the service restart is being repeated "
+            f"({str(exc) or type(exc).__name__})",
         )
     try:
-        back, back_detail = wait_until_healthy(system, need_playback, ROLLBACK_VERIFY_SECONDS)
+        back, back_detail = wait_until_healthy(system, expect, ROLLBACK_VERIFY_SECONDS)
     except (UpdateError, OSError, subprocess.SubprocessError) as exc:
         back, back_detail = False, str(exc) or type(exc).__name__
-    ending = f"back on {from_version}" if back else f"restored {from_version} but it is not healthy: {back_detail}"
-    return finish(False, f"update to {request.version} failed: {detail}; {ending}")
+    if back:
+        return finish(False, f"{failure}; back on {from_version}")
+    save_state(paths, RESTART_PENDING, restart_done=True, restarted_at=rollback_restart,
+               note=f"not seen healthy: {back_detail}")
+    return answer(False, f"{failure}; restored {from_version} but it is not healthy: {back_detail}")
 
 
 def locked(paths: Paths):
@@ -759,6 +916,9 @@ def main(arguments: list[str]) -> int:
         inbox=Path(os.environ.get("STREAM_HUB_DATA_DIR", "/etc/stream-hub")) / "update",
         runtime=Path(os.environ.get("STREAM_HUB_RUNTIME_DIR", "/run/stream-hub")),
     )
+    if action == "check":
+        print(f"{CHECK_ANSWER}{UPDATER_VERSION}")
+        return 0
     lock = locked(paths)
     if lock is None:
         print("another update is running")

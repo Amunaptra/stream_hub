@@ -6,8 +6,9 @@ ConditionPathExists=/etc/stream-hub/update/request.json
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-update apply
-# Unpack, restart, watch the device, and undo if needed.
-TimeoutStartSec=600
+# Settle an earlier run, unpack, watch, restart, watch again, and undo if
+# needed. With the stop timeout below it stays under the time the agent waits.
+TimeoutStartSec=1000
 # Runs however the update ended. If it was killed or crashed half way, the
 # previous release is put back now instead of at the next boot.
 ExecStopPost=/usr/bin/python3 /usr/local/sbin/stream-hub-update recover --restart
