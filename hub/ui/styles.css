@@ -154,3 +154,7 @@ input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(62,230,1
   .library-toolbar { grid-template-columns: 1fr 1fr; }
   .library-toolbar input { grid-column: 1 / -1; }
 }
+.health-cell .badge { margin: 0 4px 4px 0; }
+.issue-list { display: grid; gap: 6px; margin: 12px 0 4px; }
+.issue-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.issue-line small { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }

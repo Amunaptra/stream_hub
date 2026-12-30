@@ -209,6 +209,40 @@ class HubStreamHealth(BaseModel):
     checked_at: datetime
 
 
+class HubStreamHealthView(HubStreamHealth):
+    """A probe result as the panel should show it, judged on the Hub clock."""
+
+    state: Literal["ok", "failing", "standby", "stale", "disabled"]
+    age_seconds: float | None = None
+
+
+class DeviceHealthIssue(BaseModel):
+    code: str
+    level: Literal["info", "warn", "bad"]
+    detail: str | None = None
+
+
+class DeviceStreamState(BaseModel):
+    id: str | None = None
+    state: Literal["ok", "failing", "standby", "stale", "disabled"]
+    age_seconds: float | None = None
+    priority: bool = False
+
+
+class DeviceHealth(BaseModel):
+    level: Literal["ok", "warn", "bad"] = "ok"
+    issues: list[DeviceHealthIssue] = Field(default_factory=list)
+    seconds_since_heartbeat: float = 0.0
+    clock_offset_seconds: float | None = None
+    player_status: str = "unknown"
+    player_state_age_seconds: float | None = None
+    streams_ok: int = 0
+    streams_failing: int = 0
+    streams_standby: int = 0
+    streams_stale: int = 0
+    streams: list[DeviceStreamState] = Field(default_factory=list)
+
+
 class HubCommand(BaseModel):
     command_id: str
     command: Literal["player_restart", "reboot", "hub_url_change"]
@@ -295,6 +329,7 @@ class DeviceRecord(BaseModel):
     online: bool
     first_seen: datetime
     last_seen: datetime
+    health: DeviceHealth = Field(default_factory=DeviceHealth)
 
 
 class ApprovalResult(BaseModel):

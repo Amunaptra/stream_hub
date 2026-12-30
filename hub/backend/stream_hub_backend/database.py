@@ -8,14 +8,16 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .health import classify_streams, evaluate_device, parse_moment
 from .models import (
+    DeviceHealth,
     DeviceRecord,
     HubCommand,
     HubCommandRecord,
     HubHeartbeatPayload,
     HubPlaylistConfig,
     HubPlaylistDraft,
-    HubStreamHealth,
+    HubStreamHealthView,
     StreamLibraryDraft,
     StreamLibraryItem,
 )
@@ -41,6 +43,16 @@ def _password_hash(password: str, salt: bytes) -> str:
     return hashlib.scrypt(
         password.encode("utf-8"), salt=salt, n=2**14, r=8, p=1, dklen=32
     ).hex()
+
+
+def _streams_of(config_json: str | None) -> list[dict[str, object]]:
+    if not config_json:
+        return []
+    try:
+        streams = json.loads(config_json).get("streams", [])
+    except (ValueError, AttributeError):
+        return []
+    return [item for item in streams if isinstance(item, dict)]
 
 
 class HubDatabase:
@@ -418,13 +430,18 @@ class HubDatabase:
                 )
             return bool(row["approved"])
 
-    def stream_health(self, device_id: str) -> list[HubStreamHealth]:
+    def stream_health(self, device_id: str) -> list[HubStreamHealthView]:
         with self.connect() as connection:
-            exists = connection.execute(
-                "SELECT 1 FROM devices WHERE device_id = ?", (device_id,)
+            device = connection.execute(
+                "SELECT last_seen, raw_status_json FROM devices WHERE device_id = ?",
+                (device_id,),
             ).fetchone()
-            if not exists:
+            if not device:
                 raise DeviceNotFoundError(device_id)
+            reported = connection.execute(
+                "SELECT config_json FROM reported_configs WHERE device_id = ?",
+                (device_id,),
+            ).fetchone()
             rows = connection.execute(
                 """
                 SELECT stream_id, url, enabled, ok, status_code, latency_ms,
@@ -435,8 +452,26 @@ class HubDatabase:
                 """,
                 (device_id,),
             ).fetchall()
+        last_seen = datetime.fromisoformat(device["last_seen"])
+        status = json.loads(device["raw_status_json"])
+        classified = classify_streams(
+            streams=_streams_of(reported["config_json"] if reported else None),
+            checks=[
+                {
+                    "id": row["stream_id"],
+                    "enabled": bool(row["enabled"]),
+                    "ok": bool(row["ok"]),
+                    "checked_at": row["checked_at"],
+                }
+                for row in rows
+            ],
+            reported_at=parse_moment(status.get("timestamp")),
+            seconds_since_heartbeat=(
+                datetime.now(timezone.utc) - last_seen
+            ).total_seconds(),
+        )
         return [
-            HubStreamHealth(
+            HubStreamHealthView(
                 id=row["stream_id"],
                 url=row["url"],
                 enabled=bool(row["enabled"]),
@@ -445,8 +480,10 @@ class HubDatabase:
                 latency_ms=row["latency_ms"],
                 error=row["error"],
                 checked_at=datetime.fromisoformat(row["checked_at"]),
+                state=item["state"],
+                age_seconds=item["age_seconds"],
             )
-            for row in rows
+            for row, item in zip(rows, classified)
         ]
 
     def authenticate_device(self, device_id: str, token: str) -> None:
@@ -695,38 +732,88 @@ class HubDatabase:
             if cursor.rowcount == 0:
                 raise DeviceNotFoundError(device_id)
 
+    _DEVICE_QUERY = """
+        SELECT d.*, c.revision AS desired_revision, c.status AS config_sync_status,
+               c.updated_at AS config_updated_at, r.config_json AS reported_config_json
+        FROM devices d
+        LEFT JOIN desired_configs c ON c.device_id = d.device_id
+        LEFT JOIN reported_configs r ON r.device_id = d.device_id
+    """
+
+    @staticmethod
+    def _checks(
+        connection: sqlite3.Connection, device_id: str | None = None
+    ) -> dict[str, list[dict[str, object]]]:
+        query = "SELECT device_id, stream_id, enabled, ok, checked_at FROM stream_health"
+        rows = connection.execute(
+            query + (" WHERE device_id = ?" if device_id else ""),
+            (device_id,) if device_id else (),
+        ).fetchall()
+        checks: dict[str, list[dict[str, object]]] = {}
+        for row in rows:
+            checks.setdefault(row["device_id"], []).append(
+                {
+                    "id": row["stream_id"],
+                    "enabled": bool(row["enabled"]),
+                    "ok": bool(row["ok"]),
+                    "checked_at": row["checked_at"],
+                }
+            )
+        return checks
+
     def get(self, device_id: str, offline_after_seconds: int) -> DeviceRecord:
         with self.connect() as connection:
             row = connection.execute(
-                """
-                SELECT d.*, c.revision AS desired_revision, c.status AS config_sync_status
-                FROM devices d
-                LEFT JOIN desired_configs c ON c.device_id = d.device_id
-                WHERE d.device_id = ?
-                """,
-                (device_id,),
+                self._DEVICE_QUERY + " WHERE d.device_id = ?", (device_id,)
             ).fetchone()
+            checks = self._checks(connection, device_id) if row else {}
         if not row:
             raise DeviceNotFoundError(device_id)
-        return self._record(row, offline_after_seconds)
+        return self._record(row, offline_after_seconds, checks.get(device_id, []))
 
     def list(self, offline_after_seconds: int) -> list[DeviceRecord]:
         with self.connect() as connection:
             rows = connection.execute(
-                """
-                SELECT d.*, c.revision AS desired_revision, c.status AS config_sync_status
-                FROM devices d
-                LEFT JOIN desired_configs c ON c.device_id = d.device_id
+                self._DEVICE_QUERY
+                + """
                 ORDER BY COALESCE(NULLIF(d.display_name, ''), d.hostname) COLLATE NOCASE,
                          d.device_id
                 """
             ).fetchall()
-        return [self._record(row, offline_after_seconds) for row in rows]
+            checks = self._checks(connection)
+        return [
+            self._record(row, offline_after_seconds, checks.get(row["device_id"], []))
+            for row in rows
+        ]
 
     @staticmethod
-    def _record(row: sqlite3.Row, offline_after_seconds: int) -> DeviceRecord:
+    def _record(
+        row: sqlite3.Row,
+        offline_after_seconds: int,
+        checks: list[dict[str, object]] | None = None,
+    ) -> DeviceRecord:
         last_seen = datetime.fromisoformat(row["last_seen"])
-        age = (datetime.now(timezone.utc) - last_seen).total_seconds()
+        now = datetime.now(timezone.utc)
+        age = (now - last_seen).total_seconds()
+        online = age <= offline_after_seconds
+        config_updated_at = row["config_updated_at"]
+        health = evaluate_device(
+            now=now,
+            last_seen=last_seen,
+            online=online,
+            approved=bool(row["approved"]),
+            player_service=row["player_service"],
+            status=json.loads(row["raw_status_json"]),
+            streams=_streams_of(row["reported_config_json"]),
+            checks=checks or [],
+            config_sync_status=row["config_sync_status"],
+            config_updated_at=(
+                datetime.fromisoformat(config_updated_at) if config_updated_at else None
+            ),
+            disk_percent=row["disk_percent"],
+            temperature_c=row["temperature_c"],
+            log_usage_bytes=row["log_usage_bytes"],
+        )
         return DeviceRecord(
             device_id=row["device_id"],
             hostname=row["hostname"],
@@ -750,7 +837,8 @@ class HubDatabase:
             uptime_seconds=row["uptime_seconds"],
             temperature_c=row["temperature_c"],
             approved=bool(row["approved"]),
-            online=age <= offline_after_seconds,
+            online=online,
             first_seen=datetime.fromisoformat(row["first_seen"]),
             last_seen=last_seen,
+            health=DeviceHealth.model_validate(health),
         )
