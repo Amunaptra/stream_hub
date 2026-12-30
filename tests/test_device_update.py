@@ -700,3 +700,32 @@ def test_same_input_gives_the_same_package() -> None:
 
     assert builder.pack(files, "0.1.15") == builder.pack(dict(reversed(list(files.items()))), "0.1.15")
     assert builder.pack(files, "0.1.15") != builder.pack(release("0.1.16"), "0.1.16")
+
+
+def test_package_holds_the_bytes_git_stores_on_any_machine(tmp_path) -> None:
+    """A Windows checkout converts line endings; the package must not."""
+    import shutil
+    import subprocess
+
+    if shutil.which("git") is None:
+        pytest.skip("needs git")
+    repo = tmp_path / "repo"
+    (repo / "device" / "installer").mkdir(parents=True)
+
+    def git(*arguments: str) -> None:
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                        "-c", "core.autocrlf=true", *arguments], check=True, capture_output=True)
+
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    (repo / ".gitattributes").write_bytes(b"* text=auto\n")
+    (repo / "device" / "installer" / "a.rules").write_bytes(b"one\ntwo\n")
+    (repo / "pyproject.toml").write_bytes(b"[project]\n")
+    (repo / "requirements-device.txt").write_bytes(b"x==1\n")
+    git("config", "core.autocrlf", "true")
+    git("add", "-A")
+    git("commit", "-q", "-m", "one")
+
+    files, _, commit = builder.read_revision("HEAD", repo)
+
+    assert files["device/installer/a.rules"] == b"one\ntwo\n"
+    assert len(commit) == 40

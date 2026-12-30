@@ -61,7 +61,10 @@ def read_revision(rev: str, repo: Path = ROOT) -> tuple[dict[str, bytes], frozen
     commit = git("rev-parse", f"{rev}^{{commit}}").decode().strip()
     files: dict[str, bytes] = {}
     executable = set()
-    with tarfile.open(fileobj=io.BytesIO(git("archive", "--format=tar", commit, *PACKAGE_PATHS))) as archive:
+    # The package must hold the bytes git stores, whatever line-ending
+    # conversion this machine applies to its own working copy.
+    exact = ("-c", "core.autocrlf=false", "-c", "core.eol=lf")
+    with tarfile.open(fileobj=io.BytesIO(git(*exact, "archive", "--format=tar", commit, *PACKAGE_PATHS))) as archive:
         for member in archive.getmembers():
             if not member.isreg():
                 continue
