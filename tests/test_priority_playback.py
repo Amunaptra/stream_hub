@@ -123,6 +123,8 @@ def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatc
     class FakePlayer:
         def start(self): pass
         def stop(self): pass
+        def audio_ready(self): return False
+        def is_playing(self, url): return False
         def get_property(self, name):
             assert name == "idle-active"
             return False
@@ -202,6 +204,8 @@ def test_offline_priority_does_not_interrupt_or_reset_normal_rotation(monkeypatc
     class Player:
         def start(self):pass
         def stop(self):pass
+        def audio_ready(self):return False
+        def is_playing(self,url):return False
         def load(self,item):loads.append(item.id);return 0
         def restart(self):raise AssertionError('normal rotation must keep the same MPV')
     monkeypatch.setattr(PLAYER,'PersistentMpv',Player)

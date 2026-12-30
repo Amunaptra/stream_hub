@@ -234,13 +234,30 @@ class PersistentMpv:
     def __init__(self) -> None:
         self.process: subprocess.Popen[bytes] | None = None
         self._request_ids = itertools.count(1)
+        # Address handed to the last successful loadfile, None when unknown.
+        self.current_url: str | None = None
+        # Audio settings that could not be honoured at startup, None otherwise.
+        self.pending_audio: AudioSettings | None = None
 
     def start(self) -> None:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
         MPV_SOCKET.unlink(missing_ok=True)
+        self.current_url = None
         audio = load_playlist().audio
         command = [item for item in MPV_COMMAND if item != "--no-audio"]
-        command.extend(mpv_audio_options(audio))
+        try:
+            audio_options = mpv_audio_options(audio)
+            self.pending_audio = None
+        except (OSError, RuntimeError):
+            # A missing sound card must not take the picture down with it.
+            # Never substitute another card: the screen stays silent instead.
+            LOGGER.warning(
+                "audio output unavailable output=%s; starting without audio",
+                audio.output,
+            )
+            audio_options = ["--no-audio"]
+            self.pending_audio = audio
+        command.extend(audio_options)
         self.process = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL,
@@ -260,6 +277,7 @@ class PersistentMpv:
     def stop(self) -> None:
         process = self.process
         self.process = None
+        self.current_url = None
         if process is None or process.poll() is not None:
             MPV_SOCKET.unlink(missing_ok=True)
             return
@@ -275,6 +293,16 @@ class PersistentMpv:
         self.stop()
         if not STOP_REQUESTED.is_set():
             self.start()
+
+    def audio_ready(self) -> bool:
+        """True once the sound card that was missing at startup has appeared."""
+        if self.pending_audio is None:
+            return False
+        try:
+            mpv_audio_options(self.pending_audio)
+        except (OSError, RuntimeError):
+            return False
+        return True
 
     def send(self, command: list[Any], timeout: float = 3) -> None:
         process = self.process
@@ -333,14 +361,29 @@ class PersistentMpv:
             if stream.url.lower().startswith(MULTICAST_STREAM_SCHEMES)
             else DEFAULT_BUFFER_SECONDS
         )
+        self.current_url = None
         self.send(["set_property", "cache-secs", buffer_seconds])
         self.send(["set_property", "demuxer-readahead-secs", buffer_seconds])
         self.send(["loadfile", stream.url, "replace"])
+        self.current_url = stream.url
         STOP_REQUESTED.wait(0.3)
         return int((time.monotonic() - started) * 1000)
 
+    def unload(self) -> None:
+        self.current_url = None
+        self.send(["stop"])
+
     def idle(self) -> bool:
         return bool(self.get_property("idle-active"))
+
+    def is_playing(self, url: str) -> bool:
+        """True while mpv still shows this exact address and has not ended it."""
+        if self.current_url != url:
+            return False
+        try:
+            return not self.idle() and not bool(self.get_property("eof-reached"))
+        except Exception:
+            return False
 
 
 async def probe_media_frames(stream: StreamItem) -> bool:
@@ -575,7 +618,10 @@ def play_current_stream(
             if not url:
                 return "idle"
             actual = stream.model_copy(update={"url": url, "fallback_enabled": False, "fallback_url": None})
-            if stream.fallback_enabled and not main_recovered and not source_is_reachable(url):
+            # A slot that follows itself (one-stream list, repeated address) keeps
+            # the running playback: no second probe connection and no reload.
+            reused = player.is_playing(url)
+            if stream.fallback_enabled and not main_recovered and not reused and not source_is_reachable(url):
                 failed.add(role)
                 if role == "main" and "fallback" not in failed:
                     role = "fallback"
@@ -589,7 +635,7 @@ def play_current_stream(
             if deadline is not None and time.monotonic() >= deadline:
                 return "duration"
             try:
-                load_ms = player.load(actual)
+                load_ms = 0 if reused else player.load(actual)
             except Exception:
                 if role == "main" and stream.fallback_enabled and "fallback" not in failed:
                     if should_restart_after_failure(player, "unavailable", priority_playback=True):
@@ -610,8 +656,11 @@ def play_current_stream(
                 recovery.configure([stream.model_copy(update={"priority": True, "fallback_enabled": False, "fallback_url": None})])
                 recovery.defer()
             write_state("playing", actual, source_role=role, load_ms=load_ms,
-                        message="fallback playback" if role == "fallback" else "priority takeover" if stream.priority else "persistent mpv loadfile")
-            LOGGER.info("playing stream=%s source=%s seconds=%s load_ms=%s", stream.id, role, seconds, load_ms)
+                        message="continuing without reload" if reused else "fallback playback" if role == "fallback" else "priority takeover" if stream.priority else "persistent mpv loadfile")
+            if reused:
+                LOGGER.info("continuing stream=%s source=%s seconds=%s without reload", stream.id, role, seconds)
+            else:
+                LOGGER.info("playing stream=%s source=%s seconds=%s load_ms=%s", stream.id, role, seconds, load_ms)
 
             def source_changed() -> bool:
                 return interrupt() or bool(role == "fallback" and recovery and recovery.current())
@@ -651,13 +700,17 @@ def should_restart_after_failure(
         return False
     if not priority_playback:
         return True
+    # A source ending is not an MPV failure. Preserve the window/last frame
+    # and let the next loadfile replace it with the normal playlist item.
+    return not mpv_is_responsive(player)
+
+
+def mpv_is_responsive(player: PersistentMpv) -> bool:
     try:
-        # A source ending is not an MPV failure. Preserve the window/last frame
-        # and let the next loadfile replace it with the normal playlist item.
         player.get_property("idle-active")
     except Exception:
-        return True
-    return False
+        return False
+    return True
 
 
 def request_stop(_signum: int, _frame: object) -> None:
@@ -687,6 +740,14 @@ def main() -> int:
     idle_stopped = False
     try:
         while not STOP_REQUESTED.is_set():
+            if player.audio_ready():
+                LOGGER.info("audio output became available; restarting mpv with audio")
+                try:
+                    player.restart()
+                except Exception as exc:
+                    LOGGER.error("mpv restart failed error=%s", type(exc).__name__)
+                    return 3
+                continue
             try:
                 playlist = load_playlist()
                 priority.configure(playlist.streams)
@@ -700,7 +761,7 @@ def main() -> int:
             override = priority.current()
             if not enabled and override is None:
                 if not idle_stopped:
-                    player.send(["stop"])
+                    player.unload()
                     idle_stopped = True
                 write_state("idle")
                 STOP_REQUESTED.wait(1)
@@ -711,7 +772,12 @@ def main() -> int:
             stream = override or enabled[playlist_index]
             idle_stopped = False
 
-            if override is None and not stream.fallback_enabled and not source_is_reachable(stream.url):
+            if (
+                override is None
+                and not stream.fallback_enabled
+                and not player.is_playing(stream.url)
+                and not source_is_reachable(stream.url)
+            ):
                 LOGGER.warning("stream skipped offline stream=%s", stream.id)
                 playlist_index = (playlist_index + 1) % len(enabled)
                 STOP_REQUESTED.wait(1)
@@ -723,9 +789,14 @@ def main() -> int:
                 # authority. A failed side probe must not cut healthy playback.
                 return (active is not None and priority.key(active) != priority.key(stream)) if override else active is not None
 
+            def interrupted() -> bool:
+                # A sound card that appears mid-slot ends the slot the same way a
+                # priority change does; the loop then restarts mpv with audio.
+                return priority_changed() or player.audio_ready()
+
             try:
                 playback_result = play_current_stream(
-                    player, stream, 0 if override else stream.seconds, priority_changed
+                    player, stream, 0 if override else stream.seconds, interrupted
                 )
             except Exception as exc:
                 LOGGER.error(
@@ -737,6 +808,16 @@ def main() -> int:
                     priority.defer()
                 elif enabled:
                     playlist_index = (playlist_index + 1) % len(enabled)
+                if not mpv_is_responsive(player):
+                    # Every later load would fail the same way; without this the
+                    # screen stays black until someone restarts the service.
+                    write_state("reconnecting", stream, message="mpv load failed")
+                    LOGGER.warning("restarting mpv after load failure stream=%s", stream.id)
+                    try:
+                        player.restart()
+                    except Exception as restart_exc:
+                        LOGGER.error("mpv restart failed error=%s", type(restart_exc).__name__)
+                        return 3
                 STOP_REQUESTED.wait(1)
                 continue
 
