@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ from urllib.error import URLError
 from urllib.request import Request, urlopen
 
 from stream_agent.models import AudioSettings, PlaylistConfig, StreamItem
-from stream_agent.health import check_playlist, deterministic_initial_delay
+from stream_agent.health import deterministic_initial_delay
 
 
 CONFIG_FILE = Path(
@@ -232,6 +233,7 @@ def source_is_reachable(url: str, timeout: float = SOURCE_CHECK_TIMEOUT) -> bool
 class PersistentMpv:
     def __init__(self) -> None:
         self.process: subprocess.Popen[bytes] | None = None
+        self._request_ids = itertools.count(1)
 
     def start(self) -> None:
         RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
@@ -291,8 +293,9 @@ class PersistentMpv:
         process = self.process
         if process is None or process.poll() is not None:
             raise RuntimeError("mpv is not running")
+        request_id = next(self._request_ids)
         payload = json.dumps(
-            {"command": ["get_property", name]},
+            {"command": ["get_property", name], "request_id": request_id},
             separators=(",", ":"),
         ).encode("utf-8") + b"\n"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -300,16 +303,28 @@ class PersistentMpv:
             client.connect(str(MPV_SOCKET))
             client.sendall(payload)
             buffered = b""
-            while b"\n" not in buffered:
+            deadline = time.monotonic() + timeout
+            while True:
+                while b"\n" in buffered:
+                    line, buffered = buffered.split(b"\n", 1)
+                    response = json.loads(line.decode("utf-8"))
+                    # MPV can emit asynchronous events before the actual reply.
+                    # An event is not a failed property query or a dead stream.
+                    if not isinstance(response, dict) or response.get("request_id") != request_id:
+                        continue
+                    if response.get("error") != "success":
+                        raise RuntimeError(f"mpv property failed: {response.get('error')}")
+                    return response.get("data")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("mpv property response timed out")
+                client.settimeout(remaining)
                 chunk = client.recv(4096)
                 if not chunk:
                     raise RuntimeError("mpv IPC closed without a response")
                 buffered += chunk
-        line = buffered.split(b"\n", 1)[0]
-        response = json.loads(line.decode("utf-8"))
-        if response.get("error") != "success":
-            raise RuntimeError(f"mpv property failed: {response.get('error')}")
-        return response.get("data")
+                if len(buffered) > 1_048_576:
+                    raise RuntimeError("mpv IPC response exceeds limit")
 
     def load(self, stream: StreamItem) -> int:
         started = time.monotonic()
@@ -328,18 +343,45 @@ class PersistentMpv:
         return bool(self.get_property("idle-active"))
 
 
+async def probe_media_frames(stream: StreamItem) -> bool:
+    """Require decoded media, not just an RTMP/HLS stream header, for takeover."""
+    options: list[str] = []
+    if stream.url.lower().startswith(("rtsp://", "rtsps://")):
+        options = ["-rtsp_transport", "tcp"]
+    elif stream.url.lower().startswith(MULTICAST_STREAM_SCHEMES):
+        options = ["-analyzeduration", "1000000", "-probesize", "1048576"]
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ffprobe", "-v", "error", *options, "-rw_timeout", "8000000",
+            "-read_intervals", "%+0.5", "-show_entries", "frame=media_type",
+            "-of", "csv=p=0", stream.url,
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await asyncio.wait_for(process.communicate(), timeout=9.0)
+        return process.returncode == 0 and any(
+            line.split(b",", 1)[0].strip() in {b"video", b"audio"}
+            for line in stdout.splitlines()
+        )
+    except (OSError, asyncio.TimeoutError):
+        return False
+    finally:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.wait()
+
+
 async def check_logical_source(stream: StreamItem) -> bool:
-    result = await asyncio.wait_for(
-        check_playlist(PlaylistConfig(streams=[stream])), timeout=12.0
-    )
-    if result and result[0].ok:
+    if await probe_media_frames(stream):
         return True
     if stream.fallback_enabled and stream.fallback_url:
         backup = stream.model_copy(update={"url": stream.fallback_url, "fallback_enabled": False, "fallback_url": None})
-        result = await asyncio.wait_for(
-            check_playlist(PlaylistConfig(streams=[backup])), timeout=12.0
-        )
-    return bool(result and result[0].ok)
+        return await probe_media_frames(backup)
+    return False
 
 
 class PriorityMonitor:
@@ -432,6 +474,7 @@ def wait_for_stream_duration(
     deadline = started_at + seconds if seconds > 0 else None
     last_progress_at = started_at
     last_position: float | None = None
+    idle_samples = 0
 
     while not STOP_REQUESTED.is_set():
         if interrupt is not None and interrupt():
@@ -442,10 +485,26 @@ def wait_for_stream_duration(
 
         try:
             if player.idle():
-                return "idle"
+                idle_samples += 1
+                if idle_samples >= 2 and (last_position is not None or now - started_at >= 3.0):
+                    return "idle"
+                wait_seconds = PLAYBACK_POLL_SECONDS
+                if deadline is not None:
+                    wait_seconds = min(wait_seconds, max(0.0, deadline - now))
+                STOP_REQUESTED.wait(wait_seconds)
+                continue
+            idle_samples = 0
         except Exception as exc:
-            LOGGER.warning("mpv playback check failed error=%s", type(exc).__name__)
-            return "unavailable"
+            idle_samples = 0
+            # One transient IPC/property error must not abandon the current slot.
+            if time.monotonic() - last_progress_at >= PLAYBACK_STALL_SECONDS:
+                LOGGER.warning("mpv playback check persistently unavailable error=%s", type(exc).__name__)
+                return "unavailable"
+            wait_seconds = PLAYBACK_POLL_SECONDS
+            if deadline is not None:
+                wait_seconds = min(wait_seconds, max(0.0, deadline - time.monotonic()))
+            STOP_REQUESTED.wait(wait_seconds)
+            continue
 
         position_error: Exception | None = None
         try:
@@ -660,7 +719,9 @@ def main() -> int:
 
             def priority_changed() -> bool:
                 active = priority.current()
-                return (priority.key(active) != priority.key(stream)) if override else active is not None
+                # Once priority is playing, its actual playback watchdog is the
+                # authority. A failed side probe must not cut healthy playback.
+                return (active is not None and priority.key(active) != priority.key(stream)) if override else active is not None
 
             try:
                 playback_result = play_current_stream(

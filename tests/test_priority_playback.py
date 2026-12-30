@@ -103,7 +103,7 @@ def test_priority_interrupts_finite_and_infinite_playback(seconds):
     assert PLAYER.wait_for_stream_duration(object(), seconds, lambda: True) == "priority-change"
 
 
-@pytest.mark.parametrize("priority_result", ["priority-change", "idle", "stalled", "unavailable"])
+@pytest.mark.parametrize("priority_result", ["probe-drop", "idle", "stalled", "unavailable"])
 def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatch, priority_result):
     PLAYER.STOP_REQUESTED.clear()
     normal = stream("normal", seconds=11).model_copy(update={"priority": False})
@@ -143,10 +143,12 @@ def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatc
             assert interrupt()
             return "priority-change"
         if len(durations) == 2:
-            if priority_result == "priority-change":
+            if priority_result == "probe-drop":
                 for _ in range(3):
                     monitor.observe(event, False)
-                assert interrupt()
+                assert not interrupt(), "side probe failure must not stop healthy priority playback"
+                PLAYER.STOP_REQUESTED.set()
+                return "stopped"
             return priority_result
         PLAYER.STOP_REQUESTED.set()
         return "stopped"
@@ -154,8 +156,8 @@ def test_main_takes_over_ignores_priority_duration_and_resumes_normal(monkeypatc
     monkeypatch.setattr(PLAYER, "wait_for_stream_duration", wait)
     try:
         assert PLAYER.main() == 0
-        assert loads == ["normal", "event", "normal"]
-        assert durations == [11, 0, 11]
+        assert loads == (["normal", "event"] if priority_result == "probe-drop" else ["normal", "event", "normal"])
+        assert durations == ([11, 0] if priority_result == "probe-drop" else [11, 0, 11])
         assert config.model_dump_json() == original
     finally:
         PLAYER.STOP_REQUESTED.clear()
@@ -180,3 +182,45 @@ def test_priority_failure_only_restarts_unresponsive_mpv(result, responsive):
 @pytest.mark.parametrize("result", ["duration", "idle", "priority-change", "stopped"])
 def test_non_failure_results_never_trigger_restart(result):
     assert not PLAYER.should_restart_after_failure(object(), result, priority_playback=True)
+
+
+def test_offline_priority_does_not_interrupt_or_reset_normal_rotation(monkeypatch):
+    PLAYER.STOP_REQUESTED.clear()
+    one=stream('one',seconds=11).model_copy(update={'priority':False})
+    two=stream('two',seconds=7).model_copy(update={'priority':False})
+    off=stream('offline-event')
+    config=PlaylistConfig(streams=[one,two,off])
+    original=config.model_dump_json()
+    monitor=PLAYER.PriorityMonitor()
+    monkeypatch.setattr(monitor,'start',lambda:None)
+    monkeypatch.setattr(monitor,'close',lambda:None)
+    monkeypatch.setattr(PLAYER,'PriorityMonitor',lambda:monitor)
+    monkeypatch.setattr(PLAYER,'load_playlist',lambda:config)
+    monkeypatch.setattr(PLAYER,'write_state',lambda *a,**k:None)
+    monkeypatch.setattr(PLAYER.signal,'signal',lambda *a:None)
+    loads=[];durations=[];probes=[]
+    class Player:
+        def start(self):pass
+        def stop(self):pass
+        def load(self,item):loads.append(item.id);return 0
+        def restart(self):raise AssertionError('normal rotation must keep the same MPV')
+    monkeypatch.setattr(PLAYER,'PersistentMpv',Player)
+    def available(url):
+        probes.append(url)
+        assert url!=off.url
+        return True
+    monkeypatch.setattr(PLAYER,'source_is_reachable',available)
+    def wait(player,seconds,interrupt):
+        for _ in range(3):monitor.observe(off,False)
+        assert not interrupt()
+        durations.append(seconds)
+        if len(durations)==4:PLAYER.STOP_REQUESTED.set()
+        return 'duration'
+    monkeypatch.setattr(PLAYER,'wait_for_stream_duration',wait)
+    try:
+        assert PLAYER.main()==0
+        assert loads==['one','two','one','two']
+        assert durations==[11,7,11,7]
+        assert probes==[one.url,two.url,one.url,two.url]
+        assert config.model_dump_json()==original
+    finally:PLAYER.STOP_REQUESTED.clear()
