@@ -106,6 +106,9 @@ EOF
 chmod 0440 /etc/sudoers.d/stream-hub-agent
 visudo -cf /etc/sudoers.d/stream-hub-agent >/dev/null
 
+log "Installing the remote update service"
+STREAM_HUB_SOURCE_ROOT="${SOURCE_ROOT}" bash "${SOURCE_ROOT}/device/installer/update/install_updater.sh"
+
 systemctl daemon-reload
 install -m 0755 "${SOURCE_ROOT}/device/installer/audio/usb_audio_level.py" /usr/local/sbin/stream-hub-usb-audio
 install -m 0644 "${SOURCE_ROOT}/device/installer/systemd/stream-hub-usb-audio.service" /etc/systemd/system/stream-hub-usb-audio.service

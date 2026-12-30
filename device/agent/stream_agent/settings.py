@@ -10,6 +10,8 @@ from pathlib import Path
 class Settings:
     data_dir: Path
     runtime_dir: Path
+    install_root: Path = Path("/opt/stream-hub-device")
+    update_service: str = "stream-hub-update.service"
     player_service: str = "stream-player.service"
     agent_port: int = 8787
     hub_url: str | None = None
@@ -30,6 +32,9 @@ class Settings:
         return cls(
             data_dir=data_dir,
             runtime_dir=Path(os.environ.get("STREAM_HUB_RUNTIME_DIR", "/run/stream-hub")),
+            install_root=Path(
+                os.environ.get("STREAM_HUB_INSTALL_ROOT", "/opt/stream-hub-device")
+            ),
             player_service=os.environ.get("STREAM_HUB_PLAYER_SERVICE", "stream-player.service"),
             agent_port=int(os.environ.get("STREAM_HUB_AGENT_PORT", "8787")),
             hub_url=saved_hub_url or os.environ.get("STREAM_HUB_URL") or None,
@@ -63,3 +68,13 @@ class Settings:
     @property
     def hub_config_file(self) -> Path:
         return self.data_dir / "hub.json"
+
+    @property
+    def update_dir(self) -> Path:
+        """Where the agent leaves a downloaded package for the root updater."""
+        return self.data_dir / "update"
+
+    @property
+    def update_result_file(self) -> Path:
+        """Written by the root updater; the agent can only read it."""
+        return self.install_root / "update" / "result.json"

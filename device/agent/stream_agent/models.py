@@ -117,6 +117,13 @@ class DeviceInfo(BaseModel):
     capabilities: list[str]
 
 
+class PlayerProgress(BaseModel):
+    count: int = 0
+    at: datetime
+    position: float | None = None
+    stalled_seconds: float = 0.0
+
+
 class PlayerState(BaseModel):
     status: str = "unknown"
     stream_id: str | None = None
@@ -124,6 +131,7 @@ class PlayerState(BaseModel):
     source_role: Literal["main", "fallback"] | None = None
     started_at: datetime | None = None
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    progress: PlayerProgress | None = None
 
 
 class DeviceStatus(BaseModel):
@@ -187,10 +195,17 @@ class HeartbeatResponse(BaseModel):
     commands: list["DeviceCommand"] = Field(default_factory=list)
 
 
+class UpdateSpec(BaseModel):
+    version: str = Field(pattern=r"^\d+\.\d+\.\d+$")
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    size: int = Field(gt=0)
+
+
 class DeviceCommand(BaseModel):
     command_id: str
-    command: Literal["player_restart", "reboot", "hub_url_change"]
+    command: Literal["player_restart", "reboot", "hub_url_change", "update"]
     hub_url: str | None = None
+    update: UpdateSpec | None = None
     created_at: datetime
 
     @model_validator(mode="after")
@@ -212,4 +227,6 @@ class DeviceCommand(BaseModel):
             self.hub_url = self.hub_url.rstrip("/")
         elif self.hub_url is not None:
             raise ValueError("hub_url is only valid for hub_url_change")
+        if self.command == "update" and self.update is None:
+            raise ValueError("update needs a package description")
         return self

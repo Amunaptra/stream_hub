@@ -1,0 +1,702 @@
+"""The root updater: install, verify, keep or undo."""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import json
+import os
+import sys
+import tarfile
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+updater = load("stream_hub_update", ROOT / "device" / "installer" / "update" / "stream_hub_update.py")
+builder = load("build_update", ROOT / "packaging" / "build_update.py")
+
+REQUIREMENTS = b"fastapi==0.139.2\n"
+UPDATER_FILE = "device/installer/update/stream_hub_update.py"
+
+
+def release(version: str, **extra: bytes) -> dict[str, bytes]:
+    files = {
+        "pyproject.toml": f'version = "{version}"\n'.encode(),
+        "requirements-device.txt": REQUIREMENTS,
+        "device/agent/stream_agent/__init__.py": f'__version__ = "{version}"\n'.encode(),
+        "device/agent/stream_agent/heartbeat.py": f"# agent {version}\n".encode(),
+        "device/player/stream_player.py": f"# player {version}\n".encode(),
+        "device/installer/install.sh": b"#!/usr/bin/env bash\n",
+        UPDATER_FILE: b"# updater 1\n",
+    }
+    files.update({name: body for name, body in extra.items()})
+    return files
+
+
+def snapshot(root: Path) -> dict[str, str]:
+    return {
+        path.relative_to(root).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in sorted(root.rglob("*"))
+        if path.is_file() and "update" not in path.relative_to(root).parts[:1]
+    }
+
+
+class Device:
+    """A device as the updater sees it, in a temporary directory."""
+
+    def __init__(self, tmp_path: Path, version: str = "0.1.14"):
+        self.paths = updater.Paths(
+            install_root=tmp_path / "opt",
+            inbox=tmp_path / "etc" / "update",
+            runtime=tmp_path / "run",
+            updater=tmp_path / "sbin" / "stream-hub-update",
+        )
+        self.agent_dir = self.paths.install_root / "venv" / "lib" / "site-packages" / "stream_agent"
+        for name, body in release(version).items():
+            target = self.paths.install_root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(body)
+        self.agent_dir.mkdir(parents=True)
+        for source in (self.paths.install_root / "device/agent/stream_agent").iterdir():
+            (self.agent_dir / source.name).write_bytes(source.read_bytes())
+        self.paths.inbox.mkdir(parents=True)
+        self.paths.runtime.mkdir(parents=True)
+        self.paths.updater.parent.mkdir(parents=True)
+        self.paths.updater.write_bytes(b"# updater 1\n")
+
+    def request(self, files: dict[str, bytes], version: str, *, command_id: str = "cmd-1",
+                digest: str | None = None, package: bytes | None = None) -> bytes:
+        package = package if package is not None else builder.pack(files, version)
+        (self.paths.inbox / "package.tar.gz").write_bytes(package)
+        (self.paths.inbox / "request.json").write_text(json.dumps({
+            "command_id": command_id, "version": version,
+            "sha256": digest or hashlib.sha256(package).hexdigest(),
+        }))
+        return package
+
+    def version(self) -> str:
+        return updater.installed_version(self.paths.install_root)
+
+    def agent_version(self) -> str:
+        return (self.agent_dir / "__init__.py").read_text()
+
+    def result(self) -> dict:
+        return json.loads(self.paths.result_file.read_text())
+
+
+class FakeSystem:
+    """Scripted device behaviour, keyed by the release that is installed."""
+
+    def __init__(self, device: Device, behaviour: dict[str, str] | None = None, playing_before: bool = True):
+        self.device = device
+        self.behaviour = behaviour or {}
+        self.playing_before = playing_before
+        self.restarts = 0
+        self.now = 0.0
+        self.progress = 500
+        self.crashes = 0
+        self.syntax: str | None = None
+        self.needs: list[bool] = []
+
+    def agent_package_dir(self) -> Path:
+        return self.device.agent_dir
+
+    def syntax_error(self, files):
+        assert files and all(path.suffix == ".py" for path in files)
+        assert not any("installer" in path.parts for path in files)
+        return self.syntax
+
+    def player_state(self):
+        return {"status": "playing" if self.playing_before else "reconnecting"}
+
+    def restart_services(self):
+        self.restarts += 1
+        self.progress = 0
+
+    def clock(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def sample(self, need_playback):
+        self.needs.append(need_playback)
+        mode = self.behaviour.get(self.device.version(), "ok")
+        if mode == "ok":
+            self.progress += 1
+            return updater.Sample(None, 0, self.progress, "playing")
+        if mode == "frozen":
+            return updater.Sample(None, 0, self.progress, "playing")
+        if mode == "crashing":
+            self.crashes += 1
+            return updater.Sample("stream-player.service is activating", self.crashes, None, None)
+        if mode == "agent-down":
+            return updater.Sample("agent does not answer its health check", 0)
+        return updater.Sample("player is not playing (status=reconnecting)", 0, None, "reconnecting")
+
+
+def test_good_release_is_installed_and_kept(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert ok and "updated 0.1.14 -> 0.1.15" in message
+    assert device.version() == "0.1.15"
+    assert '"0.1.15"' in device.agent_version()
+    assert (device.paths.install_root / "device/player/stream_player.py").read_bytes() == b"# player 0.1.15\n"
+    assert (device.paths.install_root / "pyproject.toml").read_bytes() == b'version = "0.1.15"\n'
+    assert system.restarts == 1 and system.needs[0] is True
+    assert device.result() | {"finished_at": 0} == {
+        "command_id": "cmd-1", "ok": True, "message": message, "finished_at": 0,
+        "from_version": "0.1.14", "to_version": "0.1.15",
+    }
+    assert not device.paths.state_file.exists() and not device.paths.staging.exists()
+    leftovers = [path.name for path in device.paths.install_root.rglob("*.update-*")]
+    assert leftovers == []
+    kept = sorted(path.name for path in device.paths.previous.iterdir())
+    assert kept == ["0-device", "1-pyproject.toml", "2-stream_agent"]
+    assert b'"0.1.14"' in (device.paths.previous / "0-device/agent/stream_agent/__init__.py").read_bytes()
+
+
+def test_release_is_watched_before_it_is_kept(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    updater.apply(device.paths, system)
+
+    assert system.now >= updater.SETTLE_SECONDS
+
+
+@pytest.mark.parametrize(
+    ("mode", "reason"),
+    [
+        ("down", "player is not playing"),
+        ("frozen", "playback position is not advancing"),
+        ("agent-down", "agent does not answer"),
+        ("crashing", "a service keeps restarting"),
+    ],
+)
+def test_release_that_does_not_hold_is_undone(tmp_path, mode, reason) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": mode})
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok
+    assert reason in message and "back on 0.1.14" in message
+    assert snapshot(device.paths.install_root) == before
+    assert system.restarts == 2
+    assert device.result()["ok"] is False
+    assert not device.paths.state_file.exists()
+    assert [path.name for path in device.paths.install_root.rglob("*.update-*")] == []
+
+
+def test_crash_loop_is_not_waited_out(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": "crashing"})
+
+    updater.apply(device.paths, system)
+
+    assert system.now < 60
+
+
+def test_report_says_when_even_the_old_release_does_not_come_back(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": "down", "0.1.14": "down"})
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and device.version() == "0.1.14"
+    assert "restored 0.1.14 but it is not healthy" in message
+
+
+def test_device_with_nothing_to_play_is_judged_on_liveness(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, playing_before=False)
+
+    ok, _ = updater.apply(device.paths, system)
+
+    assert ok and set(system.needs) == {False}
+
+
+def test_stale_counter_from_the_replaced_player_is_not_mistaken_for_a_freeze() -> None:
+    class Scripted:
+        def __init__(self):
+            self.now = 0.0
+            self.counts = iter([500, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9])
+
+        def clock(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+        def sample(self, _need):
+            return updater.Sample(None, 0, next(self.counts), "playing")
+
+    ok, detail = updater.wait_until_healthy(Scripted(), True, 150)
+
+    assert ok and "verified" in detail
+
+
+def test_hiccup_restarts_the_count_of_good_playback() -> None:
+    class Scripted:
+        def __init__(self):
+            self.now = 0.0
+            self.samples = iter(
+                [updater.Sample(None, 0, n, "playing") for n in (0, 1)]
+                + [updater.Sample("player is not playing (status=reconnecting)", 0)]
+                + [updater.Sample(None, 0, n, "playing") for n in (2, 3)]
+            )
+
+        def clock(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+        def sample(self, _need):
+            return next(self.samples, updater.Sample(None, 0, 3, "playing"))
+
+    ok, detail = updater.wait_until_healthy(Scripted(), True, 60)
+
+    assert not ok and detail == "playback position is not advancing"
+
+
+def refused(tmp_path, files=None, version="0.1.15", **request) -> tuple[Device, FakeSystem, str]:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(files or release(version), version, **request)
+    system = FakeSystem(device)
+    ok, message = updater.apply(device.paths, system)
+    assert not ok and "refused" in message
+    assert snapshot(device.paths.install_root) == before
+    assert system.restarts == 0, "a refused package must not touch the running player"
+    assert device.result()["ok"] is False
+    return device, system, message
+
+
+def test_package_that_differs_from_the_announced_digest_is_refused(tmp_path) -> None:
+    _, _, message = refused(tmp_path, digest="0" * 64)
+    assert "digest" in message
+
+
+def test_tampered_file_is_refused(tmp_path) -> None:
+    good = builder.pack(release("0.1.15"), "0.1.15")
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(good), mode="r:gz") as source, tarfile.open(fileobj=raw, mode="w:gz") as out:
+        for member in source.getmembers():
+            body = source.extractfile(member).read()
+            if member.name == "device/player/stream_player.py":
+                body = b"# something else\n"
+                member.size = len(body)
+            out.addfile(member, io.BytesIO(body))
+    _, _, message = refused(tmp_path, package=raw.getvalue())
+    assert "manifest" in message
+
+
+def tar_with(entry: tarfile.TarInfo, body: bytes = b"") -> bytes:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz") as out:
+        out.addfile(entry, io.BytesIO(body))
+    return raw.getvalue()
+
+
+@pytest.mark.parametrize("name", ["../escape.py", "/etc/cron.d/x", "device/../../x", "etc/passwd", "device\\..\\x"])
+def test_package_cannot_write_outside_the_release(tmp_path, name) -> None:
+    entry = tarfile.TarInfo(name)
+    entry.size = 1
+    _, _, message = refused(tmp_path, package=tar_with(entry, b"x"))
+    assert "unsafe path" in message or "unexpected file" in message
+    assert not (tmp_path / "escape.py").exists()
+
+
+@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.LNKTYPE, tarfile.CHRTYPE])
+def test_package_cannot_carry_links_or_devices(tmp_path, kind) -> None:
+    entry = tarfile.TarInfo("device/player/stream_player.py")
+    entry.type = kind
+    entry.linkname = "/etc/shadow"
+    _, _, message = refused(tmp_path, package=tar_with(entry))
+    assert "link or device" in message
+
+
+def test_garbage_is_refused(tmp_path) -> None:
+    _, _, message = refused(tmp_path, package=b"not a package")
+    assert "gzip tar" in message
+
+
+def test_release_needing_new_dependencies_is_refused(tmp_path) -> None:
+    files = release("0.1.15", **{"requirements-device.txt": b"fastapi==0.140.0\n"})
+    _, _, message = refused(tmp_path, files=files)
+    assert "dependencies" in message
+
+
+def test_release_that_does_not_parse_on_the_device_is_refused(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+    system.syntax = "stream_player.py:12: invalid syntax"
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "does not parse" in message and system.restarts == 0
+    assert device.version() == "0.1.14"
+
+
+def test_package_must_be_the_version_that_was_asked_for(tmp_path) -> None:
+    device = Device(tmp_path)
+    package = builder.pack(release("0.1.16"), "0.1.16")
+    device.request({}, "0.1.15", package=package)
+
+    ok, message = updater.apply(device.paths, FakeSystem(device))
+
+    assert not ok and "not the requested version" in message
+
+
+@pytest.mark.parametrize(
+    "request_body",
+    [
+        {"command_id": "c", "version": "0.1.13", "sha256": "a" * 64},
+        {"command_id": "c", "version": "latest", "sha256": "a" * 64},
+        {"command_id": "c", "version": "0.1.15", "sha256": "short"},
+        {"command_id": "../x", "version": "0.1.15", "sha256": "a" * 64},
+        ["not", "an", "object"],
+    ],
+)
+def test_unusable_request_starts_nothing(tmp_path, request_body) -> None:
+    device = Device(tmp_path)
+    (device.paths.inbox / "request.json").write_text(json.dumps(request_body))
+
+    with pytest.raises(updater.UpdateError):
+        updater.apply(device.paths, FakeSystem(device))
+
+    assert not device.paths.result_file.exists()
+
+
+def test_same_release_again_changes_nothing(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.14"), "0.1.14")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert ok and message == "already on 0.1.14" and system.restarts == 0
+
+
+def test_power_cut_during_verification_is_undone_at_boot(tmp_path) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+
+    class PowerCut(FakeSystem):
+        def restart_services(self):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        updater.apply(device.paths, PowerCut(device))
+    assert device.version() == "0.1.15", "the new release was already in place"
+    assert json.loads(device.paths.state_file.read_text())["phase"] == "verifying"
+
+    outcome = updater.recover(device.paths)
+
+    assert "undone" in outcome
+    assert snapshot(device.paths.install_root) == before
+    result = device.result()
+    assert result["ok"] is False and "interrupted" in result["message"] and result["command_id"] == "cmd-1"
+    assert not device.paths.state_file.exists()
+    assert updater.recover(device.paths) == "nothing to recover"
+
+
+def test_update_that_died_while_the_device_stayed_up_is_undone_at_once(tmp_path) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+
+    class Killed(FakeSystem):
+        def sample(self, need_playback):
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        updater.apply(device.paths, Killed(device))
+    assert device.version() == "0.1.15"
+    system = FakeSystem(device)
+
+    outcome = updater.recover_running(device.paths, system)
+
+    assert "undone" in outcome and system.restarts == 1
+    assert snapshot(device.paths.install_root) == before
+    assert device.result()["ok"] is False
+
+
+def test_cleanup_after_a_finished_update_restarts_nothing(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    updater.apply(device.paths, FakeSystem(device))
+    system = FakeSystem(device)
+
+    outcome = updater.recover_running(device.paths, system)
+
+    assert outcome == "nothing to recover" and system.restarts == 0
+    assert device.version() == "0.1.15" and device.result()["ok"] is True
+
+
+def test_power_cut_between_the_two_renames_is_undone(tmp_path) -> None:
+    device = Device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    target = device.paths.install_root / "device"
+    updater.save_state(device.paths, "installing", command_id="cmd-9", from_version="0.1.14",
+                       to_version="0.1.15", targets=[str(target), str(device.agent_dir)])
+    os.rename(target, updater.old_name(target))  # old set aside, new not yet in place
+
+    updater.recover(device.paths)
+
+    assert snapshot(device.paths.install_root) == before
+
+
+def test_power_cut_after_the_decision_to_keep_finishes_the_commit(tmp_path) -> None:
+    device = Device(tmp_path)
+    target = device.paths.install_root / "pyproject.toml"
+    updater.save_state(device.paths, "committed", command_id="cmd-9", targets=[str(target)])
+    os.rename(target, updater.old_name(target))
+    target.write_bytes(b'version = "0.1.15"\n')
+
+    outcome = updater.recover(device.paths)
+
+    assert outcome == "commit completed"
+    assert target.read_bytes() == b'version = "0.1.15"\n'
+    assert not updater.old_name(target).exists()
+    assert not device.paths.result_file.exists(), "the result of a kept release is not rewritten"
+
+
+def test_power_cut_while_setting_the_old_release_aside_loses_no_part_of_it(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    moves = []
+    real_rename = os.rename
+
+    def cut_after_first_move(source, destination):
+        if ".new" in str(destination) and "previous" in str(destination):
+            moves.append(destination)
+            if len(moves) == 2:
+                raise KeyboardInterrupt
+        real_rename(source, destination)
+
+    updater.os.rename = cut_after_first_move
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            updater.apply(device.paths, FakeSystem(device))
+    finally:
+        updater.os.rename = real_rename
+    assert not device.paths.previous.exists(), "nothing half-made is shown as the previous release"
+
+    assert updater.recover(device.paths) == "commit completed"
+
+    kept = sorted(path.name for path in device.paths.previous.iterdir())
+    assert kept == ["0-device", "1-pyproject.toml", "2-stream_agent"]
+    assert device.version() == "0.1.15"
+    assert not list(device.paths.install_root.rglob("*.update-old"))
+
+
+def test_previous_release_is_left_alone_when_there_is_nothing_newer_to_keep(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    updater.apply(device.paths, FakeSystem(device))
+    before = snapshot(device.paths.previous)
+
+    updater.keep_previous(device.paths, [device.paths.install_root / "device"])
+
+    assert snapshot(device.paths.previous) == before
+
+
+def test_installation_without_a_dependency_list_is_not_updated_blind(tmp_path) -> None:
+    device = Device(tmp_path)
+    (device.paths.install_root / "requirements-device.txt").unlink()
+    before = snapshot(device.paths.install_root)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "no requirements-device.txt" in message and system.restarts == 0
+    assert {k: v for k, v in snapshot(device.paths.install_root).items() if not k.startswith("update/")} == \
+        {k: v for k, v in before.items() if not k.startswith("update/")}
+
+
+def test_updater_that_ships_with_a_kept_release_replaces_the_old_one(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15", **{UPDATER_FILE: b"# updater 2\n"}), "0.1.15")
+
+    ok, message = updater.apply(device.paths, FakeSystem(device))
+
+    assert ok and "updater replaced" in message
+    assert device.paths.updater.read_bytes() == b"# updater 2\n"
+
+
+def test_updater_of_a_rejected_release_is_never_installed(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15", **{UPDATER_FILE: b"# updater 2\n"}), "0.1.15")
+
+    updater.apply(device.paths, FakeSystem(device, {"0.1.15": "down"}))
+
+    assert device.paths.updater.read_bytes() == b"# updater 1\n"
+
+
+def test_result_names_system_files_it_did_not_install(tmp_path) -> None:
+    device = Device(tmp_path)
+    files = release("0.1.15", **{
+        "device/installer/install.sh": b"#!/usr/bin/env bash\n# changed\n",
+        "device/installer/systemd/stream-player.service": b"[Unit]\n",
+    })
+    device.request(files, "0.1.15")
+
+    ok, message = updater.apply(device.paths, FakeSystem(device))
+
+    assert ok and "system files not installed: install.sh, stream-player.service" in message
+
+
+def test_second_update_replaces_the_kept_previous_release(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    updater.apply(device.paths, FakeSystem(device))
+    device.request(release("0.1.16"), "0.1.16", command_id="cmd-2")
+
+    ok, _ = updater.apply(device.paths, FakeSystem(device))
+
+    assert ok and device.version() == "0.1.16"
+    assert b'"0.1.15"' in (device.paths.previous / "0-device/agent/stream_agent/__init__.py").read_bytes()
+    assert device.result()["command_id"] == "cmd-2"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="needs POSIX symlink semantics")
+def test_request_that_is_a_link_is_not_followed(tmp_path) -> None:
+    device = Device(tmp_path)
+    secret = tmp_path / "secret.json"
+    secret.write_text(json.dumps({"command_id": "c", "version": "0.1.15", "sha256": "a" * 64}))
+    (device.paths.inbox / "request.json").symlink_to(secret)
+
+    with pytest.raises(updater.UpdateError, match="cannot read"):
+        updater.read_request(device.paths)
+
+
+def test_oversized_package_is_refused_without_reading_it_all(tmp_path) -> None:
+    device = Device(tmp_path)
+    path = device.paths.inbox / "package.tar.gz"
+    path.write_bytes(b"x" * 2_000)
+
+    with pytest.raises(updater.UpdateError, match="too large"):
+        updater.read_untrusted(path, 1_000)
+
+
+class Probe(updater.System):
+    """The real sampling logic with the system calls stubbed out."""
+
+    def __init__(self, paths, *, service=None, agent=True, mpv=True):
+        super().__init__(paths)
+        self._service, self._agent, self._mpv = service, agent, mpv
+
+    def service_problem(self):
+        return self._service, 3
+
+    def agent_healthy(self):
+        return self._agent
+
+    def mpv_responds(self):
+        return self._mpv
+
+
+def write_state(paths, status="playing", *, age=1.0, written_ago=5.0, count=7, progress=True) -> None:
+    now = datetime.now(timezone.utc)
+    state = {"status": status, "updated_at": (now - timedelta(seconds=written_ago)).isoformat()}
+    if progress:
+        state["progress"] = {"count": count, "at": (now - timedelta(seconds=age)).isoformat()}
+    (paths.runtime / "player-state.json").write_text(json.dumps(state))
+
+
+def test_sample_passes_a_player_that_reports_moving_playback(tmp_path) -> None:
+    device = Device(tmp_path)
+    write_state(device.paths)
+
+    sample = Probe(device.paths).sample(True)
+
+    assert (sample.problem, sample.restarts, sample.progress, sample.status) == (None, 3, 7, "playing")
+
+
+@pytest.mark.parametrize(
+    ("setup", "probe", "problem"),
+    [
+        ({}, {"service": "stream-player.service is failed"}, "stream-player.service is failed"),
+        ({}, {"agent": False}, "agent does not answer"),
+        ({"status": "reconnecting"}, {}, "player is not playing (status=reconnecting)"),
+        ({"age": 60.0}, {}, "player stopped reporting progress"),
+        ({}, {"mpv": False}, "mpv does not answer"),
+    ],
+)
+def test_sample_names_what_is_wrong(tmp_path, setup, probe, problem) -> None:
+    device = Device(tmp_path)
+    write_state(device.paths, **setup)
+
+    assert problem in Probe(device.paths, **probe).sample(True).problem
+
+
+def test_state_left_by_the_replaced_player_does_not_count(tmp_path) -> None:
+    device = Device(tmp_path)
+    write_state(device.paths, written_ago=30.0)
+    probe = Probe(device.paths)
+    probe.restarted_at = datetime.now(timezone.utc) - timedelta(seconds=10)
+
+    assert probe.sample(True).problem == "player has not reported since the restart"
+    write_state(device.paths, written_ago=5.0)
+    assert probe.sample(True).problem is None
+
+
+def test_idle_device_needs_no_playback_to_pass(tmp_path) -> None:
+    device = Device(tmp_path)
+    write_state(device.paths, "reconnecting", progress=False)
+
+    assert Probe(device.paths, mpv=False).sample(False).problem is None
+    (device.paths.runtime / "player-state.json").unlink()
+    assert Probe(device.paths).sample(False).problem == "player wrote no usable state"
+
+
+def test_package_built_from_the_working_tree_is_accepted_by_the_updater(tmp_path) -> None:
+    files = {
+        path.relative_to(ROOT).as_posix(): path.read_bytes()
+        for path in (ROOT / "device").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts and ".egg-info" not in path.as_posix()
+    }
+    for name in ("pyproject.toml", "requirements-device.txt"):
+        files[name] = (ROOT / name).read_bytes()
+    version = builder.release_version(files)
+
+    manifest = updater.unpack(builder.pack(files, version), tmp_path / "staging")
+
+    assert manifest["version"] == version == updater.installed_version(tmp_path / "staging")
+    assert updater.parse_version(version) >= updater.MIN_VERSION
+    assert (tmp_path / "staging" / UPDATER_FILE).read_bytes() == (ROOT / UPDATER_FILE).read_bytes()
+
+
+def test_same_input_gives_the_same_package() -> None:
+    files = release("0.1.15")
+
+    assert builder.pack(files, "0.1.15") == builder.pack(dict(reversed(list(files.items()))), "0.1.15")
+    assert builder.pack(files, "0.1.15") != builder.pack(release("0.1.16"), "0.1.16")

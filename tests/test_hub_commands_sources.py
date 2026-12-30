@@ -66,7 +66,9 @@ def test_reason_never_travels_to_the_device(tmp_path) -> None:
     client, _ = approved_client(tmp_path)
     give(client, reason="Bakım")
 
-    assert set(heartbeat_commands(client)[0]) == {"command_id", "command", "hub_url", "created_at"}
+    sent = heartbeat_commands(client)[0]
+    assert set(sent) == {"command_id", "command", "hub_url", "update", "created_at"}
+    assert "Bakım" not in str(sent)
     client.__exit__(None, None, None)
 
 

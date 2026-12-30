@@ -49,6 +49,13 @@ def validate_stream_url(value: str) -> str:
     return f"{scheme}://{destination}:{port}"
 
 
+class HubPlayerProgress(BaseModel):
+    count: int = 0
+    at: datetime
+    position: float | None = None
+    stalled_seconds: float = 0.0
+
+
 class HubPlayerState(BaseModel):
     status: str = "unknown"
     stream_id: str | None = None
@@ -56,6 +63,7 @@ class HubPlayerState(BaseModel):
     source_role: Literal["main", "fallback"] | None = None
     started_at: datetime | None = None
     updated_at: datetime
+    progress: HubPlayerProgress | None = None
 
 
 class HubDeviceStatus(BaseModel):
@@ -264,11 +272,50 @@ class SourceRecord(BaseModel):
     devices: list[SourceDevice]
 
 
+class HubUpdateSpec(BaseModel):
+    version: str
+    sha256: str
+    size: int
+
+
 class HubCommand(BaseModel):
     command_id: str
-    command: Literal["player_restart", "reboot", "hub_url_change"]
+    command: Literal["player_restart", "reboot", "hub_url_change", "update"]
     hub_url: str | None = None
+    update: HubUpdateSpec | None = None
     created_at: datetime
+
+
+class DeviceUpdateRecord(HubUpdateSpec):
+    file_count: int
+    commit: str | None = None
+    uploaded_at: datetime
+    devices_on_version: int = 0
+    devices_total: int = 0
+
+
+class UpdateRolloutRequest(BaseModel):
+    device_ids: list[str] = Field(min_length=1, max_length=200)
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class UpdateRolloutResult(BaseModel):
+    device_id: str
+    name: str
+    ok: bool
+    detail: str
+
+
+class UpdateDeviceStatus(BaseModel):
+    device_id: str
+    name: str
+    agent_version: str
+    online: bool
+    capable: bool
+    on_version: bool
+    command_status: str | None = None
+    command_age_seconds: float | None = None
+    command_message: str | None = None
 
 
 class HubCommandRequest(BaseModel):

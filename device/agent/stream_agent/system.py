@@ -45,6 +45,16 @@ class SystemController:
             return False, (result.stderr or result.stdout or "reboot failed").strip()
         return True, "reboot requested"
 
+    def start_update(self) -> tuple[bool, str]:
+        """Ask systemd to run the root updater. Returns at once."""
+        result = self._run(
+            ["sudo", "-n", "systemctl", "start", "--no-block", self.settings.update_service],
+            timeout=15,
+        )
+        if result.returncode:
+            return False, (result.stderr or result.stdout or "updater did not start").strip()
+        return True, "update started"
+
     def recent_logs(self, lines: int) -> str:
         lines = max(20, min(lines, 2_000))
         result = self._run(

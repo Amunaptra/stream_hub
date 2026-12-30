@@ -169,3 +169,8 @@ input:focus { border-color: var(--accent-2); box-shadow: 0 0 0 3px rgba(62,230,1
 .command-actions .command-note { flex: 1 1 160px; }
 .command-history { display: grid; gap: 6px; margin-top: 12px; }
 .section > small { display: block; color: var(--muted); font-size: 11px; margin-top: 8px; }
+.source-row .actions { display: flex; gap: 7px; }
+.update-devices-title { margin: 22px 0 0; }
+.update-devices-title:empty { display: none; }
+.library-choice.update-choice { grid-template-columns: 28px minmax(0,1fr) auto; }
+

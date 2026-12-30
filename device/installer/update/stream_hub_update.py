@@ -1,0 +1,689 @@
+#!/usr/bin/env python3
+"""Install a Stream Hub device release and undo it if the device does not come back.
+
+Runs as root from stream-hub-update.service. The agent only downloads a package
+and asks for this service to start; everything that needs privileges happens
+here, and the decision to keep or undo a release is taken here too, without
+asking the agent that was just replaced.
+
+    apply              install the requested package, verify, commit or roll back
+    recover            at boot: undo an update that never reached its commit
+    recover --restart  after the update service stops: the same, and restart
+                       the services if a release had to be put back
+
+Standard library only. Must run on the device's system Python (3.10).
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+UPDATER_VERSION = 1
+MIN_VERSION = (0, 1, 14)  # older releases have no progress counter to verify against
+MAX_PACKAGE_BYTES = 32 * 1024 * 1024
+MAX_UNPACKED_BYTES = 64 * 1024 * 1024
+MAX_FILES = 2_000
+VERSION_PATTERN = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PACKAGE_ROOTS = ("device/",)
+PACKAGE_FILES = ("pyproject.toml", "requirements-device.txt")
+AGENT_PACKAGE = "device/agent/stream_agent"
+UPDATER_IN_PACKAGE = "device/installer/update/stream_hub_update.py"
+SERVICES = ("stream-agent.service", "stream-player.service")
+
+SETTLE_SECONDS = 20.0
+VERIFY_TIMEOUT_SECONDS = 150.0
+ROLLBACK_VERIFY_SECONDS = 90.0
+SAMPLE_SECONDS = 3.0
+STATE_FRESH_SECONDS = 20.0
+REQUIRED_PROGRESS = 2
+
+
+class UpdateError(Exception):
+    """The update cannot go ahead or did not hold. The message reaches the panel."""
+
+
+@dataclass(frozen=True)
+class Paths:
+    install_root: Path = Path("/opt/stream-hub-device")
+    inbox: Path = Path("/etc/stream-hub/update")
+    runtime: Path = Path("/run/stream-hub")
+    updater: Path = Path("/usr/local/sbin/stream-hub-update")
+
+    @property
+    def work(self) -> Path:
+        return self.install_root / "update"
+
+    @property
+    def state_file(self) -> Path:
+        return self.work / "state.json"
+
+    @property
+    def result_file(self) -> Path:
+        return self.work / "result.json"
+
+    @property
+    def staging(self) -> Path:
+        return self.work / "staging"
+
+    @property
+    def previous(self) -> Path:
+        return self.work / "previous"
+
+    @property
+    def venv_python(self) -> Path:
+        return self.install_root / "venv" / "bin" / "python"
+
+
+@dataclass(frozen=True)
+class Request:
+    command_id: str
+    version: str
+    sha256: str
+
+
+@dataclass
+class Sample:
+    """One look at the device. `problem` is None when nothing is wrong."""
+
+    problem: str | None
+    restarts: int = 0
+    progress: int | None = None
+    status: str | None = None
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def aware(moment: datetime) -> datetime:
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def parse_version(text: str) -> tuple[int, int, int]:
+    match = VERSION_PATTERN.match(text or "")
+    if not match:
+        raise UpdateError(f"not a release version: {text!r}")
+    return tuple(int(part) for part in match.groups())  # type: ignore[return-value]
+
+
+def atomic_json(path: Path, payload: dict[str, Any], mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp")
+    with open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+def read_json(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def read_untrusted(path: Path, limit: int) -> bytes:
+    """Read a file the unprivileged agent wrote: a plain file, never a link."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise UpdateError(f"cannot read {path.name}: {type(exc).__name__}") from exc
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise UpdateError(f"{path.name} is not a regular file")
+        if info.st_size > limit:
+            raise UpdateError(f"{path.name} is too large")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise UpdateError(f"{path.name} is too large")
+    return data
+
+
+def installed_version(tree: Path) -> str:
+    """Version of the release in a device tree, read without importing it."""
+    try:
+        text = (tree / AGENT_PACKAGE / "__init__.py").read_text(encoding="utf-8")
+    except OSError:
+        return "unknown"
+    match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
+    return match.group(1) if match else "unknown"
+
+
+def read_request(paths: Paths) -> Request:
+    try:
+        raw = json.loads(read_untrusted(paths.inbox / "request.json", 4_096).decode("utf-8"))
+    except ValueError as exc:
+        raise UpdateError("request.json is not valid JSON") from exc
+    if not isinstance(raw, dict):
+        raise UpdateError("request.json is not an object")
+    command_id, version, digest = (str(raw.get(key, "")) for key in ("command_id", "version", "sha256"))
+    if not COMMAND_ID_PATTERN.match(command_id):
+        raise UpdateError("request has no usable command id")
+    if parse_version(version) < MIN_VERSION:
+        raise UpdateError(f"{version} is older than the first remotely updatable release")
+    if not SHA256_PATTERN.match(digest):
+        raise UpdateError("request has no usable package digest")
+    return Request(command_id, version, digest)
+
+
+def safe_member_name(name: str) -> str:
+    cleaned = name.replace("\\", "/")
+    parts = cleaned.split("/")
+    if cleaned.startswith("/") or any(part in ("", ".", "..") for part in parts) or ":" in cleaned:
+        raise UpdateError(f"package has an unsafe path: {name!r}")
+    if cleaned != "manifest.json" and cleaned not in PACKAGE_FILES and not cleaned.startswith(PACKAGE_ROOTS):
+        raise UpdateError(f"package has an unexpected file: {name!r}")
+    return cleaned
+
+
+def unpack(package: bytes, destination: Path) -> dict[str, Any]:
+    """Extract a release into an empty directory and check it against its manifest."""
+    if destination.exists():
+        shutil.rmtree(destination)
+    destination.mkdir(parents=True)
+    written: dict[str, str] = {}
+    total = 0
+    try:
+        archive = tarfile.open(fileobj=io.BytesIO(package), mode="r:gz")
+    except (tarfile.TarError, OSError, EOFError) as exc:
+        raise UpdateError("package is not a gzip tar archive") from exc
+    with archive:
+        try:
+            members = archive.getmembers()
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise UpdateError("package archive is damaged") from exc
+        if len(members) > MAX_FILES:
+            raise UpdateError("package has too many files")
+        for member in members:
+            if member.isdir():
+                continue
+            if not member.isreg():
+                raise UpdateError(f"package has a link or device entry: {member.name!r}")
+            name = safe_member_name(member.name)
+            total += member.size
+            if total > MAX_UNPACKED_BYTES:
+                raise UpdateError("package is too large when unpacked")
+            source = archive.extractfile(member)
+            if source is None or name in written:
+                raise UpdateError(f"package entry cannot be read: {member.name!r}")
+            data = source.read()
+            target = destination / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            os.chmod(target, 0o755 if member.mode & 0o111 else 0o644)
+            written[name] = hashlib.sha256(data).hexdigest()
+
+    manifest = read_json(destination / "manifest.json")
+    if not manifest or manifest.get("format") != 1 or not isinstance(manifest.get("files"), dict):
+        raise UpdateError("package has no usable manifest")
+    written.pop("manifest.json", None)
+    if written != manifest["files"]:
+        raise UpdateError("package contents do not match its manifest")
+    for required in (*PACKAGE_FILES, f"{AGENT_PACKAGE}/__init__.py", "device/player/stream_player.py"):
+        if required not in written:
+            raise UpdateError(f"package is missing {required}")
+    for directory in [destination, *(path for path in destination.rglob("*") if path.is_dir())]:
+        os.chmod(directory, 0o755)
+    return manifest
+
+
+class System:
+    """Everything that touches the running device. Replaced by a fake in tests."""
+
+    def __init__(self, paths: Paths, agent_port: int = 8787):
+        self.paths = paths
+        self.agent_port = agent_port
+        self.restarted_at: datetime | None = None
+
+    @staticmethod
+    def _run(command: list[str], timeout: float = 60) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(command, check=False, capture_output=True, text=True, timeout=timeout)
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+    def clock(self) -> float:
+        return time.monotonic()
+
+    def agent_package_dir(self) -> Path:
+        code = (
+            "import importlib.util as u; s = u.find_spec('stream_agent'); "
+            "print(list(s.submodule_search_locations)[0])"
+        )
+        result = self._run([str(self.paths.venv_python), "-I", "-c", code], timeout=30)
+        location = Path(result.stdout.strip()) if result.returncode == 0 and result.stdout.strip() else None
+        venv = (self.paths.install_root / "venv").resolve()
+        if location is None or venv not in location.resolve().parents:
+            raise UpdateError("installed agent package was not found in the device environment")
+        return location
+
+    def syntax_error(self, files: list[Path]) -> str | None:
+        """Parse with the device's own interpreter; nothing from the package is run."""
+        code = (
+            "import ast, sys\n"
+            "for name in sys.argv[1:]:\n"
+            "    try:\n"
+            "        ast.parse(open(name, encoding='utf-8').read(), name)\n"
+            "    except SyntaxError as exc:\n"
+            "        print(f'{name}:{exc.lineno}: {exc.msg}'); sys.exit(1)\n"
+        )
+        result = self._run([str(self.paths.venv_python), "-I", "-c", code, *map(str, files)], timeout=60)
+        if result.returncode == 0:
+            return None
+        return (result.stdout or result.stderr or "syntax check failed").strip()[-200:]
+
+    def restart_services(self) -> None:
+        self.restarted_at = datetime.now(timezone.utc)
+        result = self._run(["systemctl", "restart", *SERVICES], timeout=90)
+        if result.returncode:
+            raise UpdateError(f"services did not restart: {(result.stderr or result.stdout).strip()[-200:]}")
+
+    def service_problem(self) -> tuple[str | None, int]:
+        restarts = 0
+        for unit in SERVICES:
+            shown = self._run(["systemctl", "show", unit, "-p", "ActiveState", "-p", "NRestarts"], timeout=15)
+            values = dict(line.split("=", 1) for line in shown.stdout.splitlines() if "=" in line)
+            try:
+                restarts += int(values.get("NRestarts", "0"))
+            except ValueError:
+                pass
+            if values.get("ActiveState") != "active":
+                return f"{unit} is {values.get('ActiveState', 'unknown')}", restarts
+        return None, restarts
+
+    def agent_healthy(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.agent_port}/healthz", timeout=3) as response:
+                return json.loads(response.read().decode("utf-8")) == {"ok": True}
+        except Exception:
+            return False
+
+    def mpv_responds(self) -> bool:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(3)
+                connection.connect(str(self.paths.runtime / "mpv.sock"))
+                connection.sendall(b'{"command": ["get_property", "idle-active"], "request_id": 7}\n')
+                buffer = b""
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline:
+                    chunk = connection.recv(4_096)
+                    if not chunk:
+                        return False
+                    buffer += chunk
+                    for line in buffer.split(b"\n")[:-1]:
+                        try:
+                            reply = json.loads(line)
+                        except ValueError:
+                            continue
+                        if reply.get("request_id") == 7:
+                            return reply.get("error") == "success"
+        except Exception:
+            return False
+        return False
+
+    def player_state(self) -> dict[str, Any]:
+        return read_json(self.paths.runtime / "player-state.json") or {}
+
+    def sample(self, need_playback: bool) -> Sample:
+        problem, restarts = self.service_problem()
+        if problem:
+            return Sample(problem, restarts)
+        if not self.agent_healthy():
+            return Sample("agent does not answer its health check", restarts)
+        state = self.player_state()
+        status = state.get("status")
+        progress = state.get("progress") if isinstance(state.get("progress"), dict) else {}
+        try:
+            written = aware(datetime.fromisoformat(str(state.get("updated_at"))))
+            reported = aware(datetime.fromisoformat(str(progress.get("at") or state.get("updated_at"))))
+        except (TypeError, ValueError):
+            return Sample("player wrote no usable state", restarts, status=status)
+        age = (datetime.now(timezone.utc) - reported).total_seconds()
+        # The state file outlives the service. What the replaced player left
+        # behind says nothing about the one that was just started.
+        if self.restarted_at is not None and written < self.restarted_at:
+            return Sample("player has not reported since the restart", restarts, status=status)
+        count = progress.get("count") if isinstance(progress.get("count"), int) else None
+        if need_playback:
+            if status != "playing":
+                return Sample(f"player is not playing (status={status})", restarts, count, status)
+            if age > STATE_FRESH_SECONDS:
+                return Sample("player stopped reporting progress", restarts, count, status)
+            if not self.mpv_responds():
+                return Sample("mpv does not answer on its control socket", restarts, count, status)
+        return Sample(None, restarts, count, status)
+
+
+def save_state(paths: Paths, phase: str, **details: Any) -> None:
+    current = read_json(paths.state_file) or {}
+    current.update(details)
+    current.update({"phase": phase, "updated_at": utc_now(), "updater": UPDATER_VERSION})
+    atomic_json(paths.state_file, current, 0o600)
+
+
+def save_result(paths: Paths, command_id: str, ok: bool, message: str, **details: Any) -> None:
+    atomic_json(
+        paths.result_file,
+        {"command_id": command_id, "ok": ok, "message": message[:480], "finished_at": utc_now(), **details},
+        0o644,
+    )
+
+
+def old_name(path: Path) -> Path:
+    return path.with_name(path.name + ".update-old")
+
+
+def remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def swap_in(target: Path, replacement: Path) -> None:
+    """Put `replacement` at `target`, keeping what was there under .update-old."""
+    remove(old_name(target))
+    if target.exists():
+        os.rename(target, old_name(target))
+    os.rename(replacement, target)
+
+
+def restore(targets: list[Path]) -> list[str]:
+    """Bring back every target whose previous content is still set aside."""
+    restored = []
+    for target in targets:
+        kept = old_name(target)
+        if not kept.exists():
+            continue
+        failed = target.with_name(target.name + ".update-failed")
+        remove(failed)
+        if target.exists():
+            os.rename(target, failed)
+        os.rename(kept, target)
+        remove(failed)
+        restored.append(target.name)
+    return restored
+
+
+def keep_previous(paths: Paths, targets: list[Path]) -> None:
+    """After a commit, the replaced release stays on disk for a manual return.
+
+    Collected beside the old copy and swapped in at the end, so a run that is
+    cut short can be finished later without losing either copy.
+    """
+    collecting = paths.previous.with_name(paths.previous.name + ".new")
+    for index, target in enumerate(targets):
+        kept = old_name(target)
+        if kept.exists():
+            collecting.mkdir(parents=True, exist_ok=True)
+            destination = collecting / f"{index}-{target.name}"
+            remove(destination)
+            os.rename(kept, destination)
+    if collecting.exists():
+        remove(paths.previous)
+        os.rename(collecting, paths.previous)
+
+
+def wait_until_healthy(system: System, need_playback: bool, timeout: float) -> tuple[bool, str]:
+    """Watch the restarted device. True once it has held up long enough."""
+    started = system.clock()
+    first_restarts: int | None = None
+    first_progress: int | None = None
+    reason = "no sample taken"
+    while True:
+        elapsed = system.clock() - started
+        sample = system.sample(need_playback)
+        if first_restarts is None:
+            first_restarts = sample.restarts
+        if sample.restarts - first_restarts >= 2:
+            return False, "a service keeps restarting"
+        if sample.problem is None:
+            if sample.progress is not None and (first_progress is None or sample.progress < first_progress):
+                first_progress = sample.progress
+            moved = (
+                not need_playback
+                or (sample.progress is not None and first_progress is not None
+                    and sample.progress - first_progress >= REQUIRED_PROGRESS)
+            )
+            if moved and elapsed >= SETTLE_SECONDS:
+                return True, f"verified in {round(elapsed)}s"
+            reason = "playback position is not advancing" if not moved else "still settling"
+        else:
+            reason = sample.problem
+            first_progress = None
+        if elapsed >= timeout:
+            return False, reason
+        system.sleep(SAMPLE_SECONDS)
+
+
+def changed_system_files(previous_device: Path, new_device: Path) -> list[str]:
+    """Installer files that differ. They travel in the tree but are not installed."""
+    changed = []
+    root = new_device / "installer"
+    for path in sorted(root.rglob("*")) if root.exists() else []:
+        if not path.is_file():
+            continue
+        relative = path.relative_to(new_device)
+        if f"device/{relative.as_posix()}" == UPDATER_IN_PACKAGE:
+            continue
+        before = previous_device / relative
+        if not before.exists() or before.read_bytes() != path.read_bytes():
+            changed.append(relative.name)
+    return changed
+
+
+def install_updater(paths: Paths) -> bool:
+    """Take the updater that came with the committed release, if it differs."""
+    shipped = paths.install_root / UPDATER_IN_PACKAGE
+    try:
+        new = shipped.read_bytes()
+        if paths.updater.exists() and paths.updater.read_bytes() == new:
+            return False
+        temporary = paths.updater.with_name(f".{paths.updater.name}.new")
+        temporary.write_bytes(new)
+        os.chmod(temporary, 0o755)
+        os.replace(temporary, paths.updater)
+        return True
+    except OSError:
+        return False
+
+
+def recover(paths: Paths) -> str:
+    """Finish or undo whatever an interrupted run left behind."""
+    state = read_json(paths.state_file)
+    if not state:
+        return "nothing to recover"
+    targets = [Path(item) for item in state.get("targets", [])]
+    phase = state.get("phase")
+    if phase == "committed":
+        keep_previous(paths, targets)
+        outcome = "commit completed"
+    elif phase in ("installing", "verifying", "rolling-back"):
+        restored = restore(targets)
+        outcome = f"interrupted update undone ({', '.join(restored) or 'nothing was replaced yet'})"
+        if state.get("command_id"):
+            save_result(
+                paths, str(state["command_id"]), False,
+                f"update to {state.get('to_version')} was interrupted; "
+                f"device is back on {state.get('from_version')}",
+                from_version=state.get("from_version"), to_version=state.get("to_version"),
+            )
+    else:
+        outcome = f"no action for phase {phase}"
+    remove(paths.staging)
+    remove(paths.state_file)
+    return outcome
+
+
+def recover_running(paths: Paths, system: System) -> str:
+    """Undo an update whose run died while the device stayed up.
+
+    Without this a release that was never verified would keep running until
+    the next boot, and be taken away then.
+    """
+    state = read_json(paths.state_file) or {}
+    undo = state.get("phase") in ("installing", "verifying", "rolling-back")
+    outcome = recover(paths)
+    if undo:
+        try:
+            system.restart_services()
+        except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+            outcome += f"; services did not restart: {exc}"
+    return outcome
+
+
+def apply(paths: Paths, system: System) -> tuple[bool, str]:
+    recover(paths)
+    request = read_request(paths)
+    from_version = installed_version(paths.install_root)
+
+    def finish(ok: bool, message: str) -> tuple[bool, str]:
+        save_result(paths, request.command_id, ok, message, from_version=from_version, to_version=request.version)
+        remove(paths.staging)
+        remove(paths.state_file)
+        return ok, message
+
+    try:
+        package = read_untrusted(paths.inbox / "package.tar.gz", MAX_PACKAGE_BYTES)
+        if hashlib.sha256(package).hexdigest() != request.sha256:
+            raise UpdateError("package does not match the digest the Hub announced")
+        manifest = unpack(package, paths.staging)
+        if manifest.get("version") != request.version or installed_version(paths.staging) != request.version:
+            raise UpdateError("package is not the requested version")
+        if from_version == request.version:
+            return finish(True, f"already on {request.version}")
+        installed_requirements = paths.install_root / "requirements-device.txt"
+        if not installed_requirements.is_file():
+            raise UpdateError("device has no requirements-device.txt to compare the release with")
+        if (paths.staging / "requirements-device.txt").read_bytes() != installed_requirements.read_bytes():
+            raise UpdateError("release changes Python dependencies; it needs a full install, not a remote update")
+        sources = [path for path in (paths.staging / "device").rglob("*.py") if "installer" not in path.parts]
+        problem = system.syntax_error(sources)
+        if problem:
+            raise UpdateError(f"release does not parse on this device: {problem}")
+        agent_dir = system.agent_package_dir()
+    except UpdateError as exc:
+        return finish(False, f"update to {request.version} refused: {exc}")
+    except OSError as exc:
+        return finish(False, f"update to {request.version} refused: {type(exc).__name__}")
+
+    was_playing = system.player_state().get("status") == "playing"
+    agent_new = agent_dir.with_name(agent_dir.name + ".update-new")
+    replacements = [
+        (paths.install_root / "device", paths.staging / "device"),
+        (paths.install_root / "pyproject.toml", paths.staging / "pyproject.toml"),
+        (agent_dir, agent_new),
+    ]
+    targets = [target for target, _ in replacements]
+    try:
+        remove(agent_new)
+        shutil.copytree(paths.staging / AGENT_PACKAGE, agent_new)
+        save_state(
+            paths, "installing", command_id=request.command_id, from_version=from_version,
+            to_version=request.version, targets=[str(target) for target in targets], started_at=utc_now(),
+        )
+        for target, replacement in replacements:
+            swap_in(target, replacement)
+        save_state(paths, "verifying")
+        system.restart_services()
+        healthy, detail = wait_until_healthy(system, was_playing, VERIFY_TIMEOUT_SECONDS)
+    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+        healthy, detail = False, str(exc) or type(exc).__name__
+
+    if healthy:
+        changed = changed_system_files(old_name(targets[0]), targets[0])
+        notes = f"; system files not installed: {', '.join(changed[:6])}" if changed else ""
+        save_state(paths, "committed")
+        keep_previous(paths, targets)
+        if install_updater(paths):
+            notes += "; updater replaced"
+        return finish(True, f"updated {from_version} -> {request.version}; {detail}{notes}")
+
+    save_state(paths, "rolling-back")
+    restore(targets)
+    remove(agent_new)
+    try:
+        system.restart_services()
+        back, back_detail = wait_until_healthy(system, was_playing, ROLLBACK_VERIFY_SECONDS)
+    except (UpdateError, OSError, subprocess.SubprocessError) as exc:
+        back, back_detail = False, str(exc) or type(exc).__name__
+    ending = f"back on {from_version}" if back else f"restored {from_version} but it is not healthy: {back_detail}"
+    return finish(False, f"update to {request.version} failed: {detail}; {ending}")
+
+
+def locked(paths: Paths):
+    """One run at a time. Returns the open lock file, or None if another run holds it."""
+    paths.work.mkdir(parents=True, exist_ok=True)
+    handle = open(paths.work / "lock", "w")
+    try:
+        import fcntl
+
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def main(arguments: list[str]) -> int:
+    action = arguments[1] if len(arguments) > 1 else "apply"
+    paths = Paths(
+        install_root=Path(os.environ.get("STREAM_HUB_INSTALL_ROOT", "/opt/stream-hub-device")),
+        inbox=Path(os.environ.get("STREAM_HUB_DATA_DIR", "/etc/stream-hub")) / "update",
+        runtime=Path(os.environ.get("STREAM_HUB_RUNTIME_DIR", "/run/stream-hub")),
+    )
+    lock = locked(paths)
+    if lock is None:
+        print("another update is running")
+        return 0
+    with lock:
+        if action == "recover":
+            if "--restart" in arguments[2:]:
+                print(recover_running(paths, System(paths)))
+            else:
+                print(recover(paths))
+            return 0
+        if action != "apply":
+            print(f"unknown action: {action}")
+            return 2
+        try:
+            ok, message = apply(paths, System(paths))
+        except UpdateError as exc:
+            # No usable request: there is no command to answer.
+            print(f"update not started: {exc}")
+            return 1
+        print(message)
+        return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

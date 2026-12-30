@@ -60,6 +60,7 @@ PLAYBACK_STALL_SECONDS = max(
 )
 PLAYBACK_PROGRESS_EPSILON = 0.02
 PLAYBACK_END_CONFIRM_SECONDS = 0.25
+PROGRESS_REPORT_SECONDS = 5.0
 STOP_REQUESTED = threading.Event()
 DEFAULT_BUFFER_SECONDS = max(
     0.25,
@@ -148,6 +149,38 @@ def atomic_state(payload: dict[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+# What the last state said, and how far playback has moved since. The state
+# file otherwise changes only on a transition, so a player that stopped moving
+# would keep saying "playing" for ever.
+_LAST_STATE: dict[str, Any] = {}
+_PROGRESS: dict[str, Any] = {"count": 0, "position": None, "reported": 0.0}
+
+
+def progress_snapshot(position: float | None = None, stalled_for: float = 0.0) -> dict[str, Any]:
+    return {
+        "count": _PROGRESS["count"],
+        "at": datetime.now(timezone.utc).isoformat(),
+        "position": position,
+        "stalled_seconds": round(max(0.0, stalled_for), 1),
+    }
+
+
+def report_progress(position: float | None, stalled_for: float) -> None:
+    """Refresh the state file while a source plays. Never disturbs playback."""
+    now = time.monotonic()
+    if now - _PROGRESS["reported"] < PROGRESS_REPORT_SECONDS or not _LAST_STATE:
+        return
+    _PROGRESS["reported"] = now
+    previous = _PROGRESS["position"]
+    if position is not None and (previous is None or position != previous):
+        _PROGRESS["count"] += 1
+    _PROGRESS["position"] = position
+    try:
+        atomic_state({**_LAST_STATE, "progress": progress_snapshot(position, stalled_for)})
+    except Exception as exc:
+        LOGGER.debug("progress report skipped error=%s", type(exc).__name__)
+
+
 def write_state(
     status: str,
     stream: StreamItem | None = None,
@@ -171,7 +204,11 @@ def write_state(
             "message": message,
             "load_ms": load_ms,
         }
-    atomic_state(payload)
+    _LAST_STATE.clear()
+    _LAST_STATE.update(payload)
+    _PROGRESS["position"] = None
+    _PROGRESS["reported"] = time.monotonic()
+    atomic_state({**payload, "progress": progress_snapshot()})
 
 
 def parse_playlist(raw: str) -> PlaylistConfig:
@@ -542,6 +579,7 @@ def wait_for_stream_duration(
             return "priority-change"
         now = time.monotonic()
         player.progress = (last_position, now - last_progress_at)
+        report_progress(last_position, now - last_progress_at)
         if deadline is not None and now >= deadline:
             return "duration"
 

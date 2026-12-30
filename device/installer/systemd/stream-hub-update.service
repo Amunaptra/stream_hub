@@ -1,0 +1,13 @@
+[Unit]
+Description=Stream Hub device update
+Documentation=https://github.com/Amunaptra/stream_hub
+ConditionPathExists=/etc/stream-hub/update/request.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-update apply
+# Unpack, restart, watch the device, and undo if needed.
+TimeoutStartSec=600
+# Runs however the update ended. If it was killed or crashed half way, the
+# previous release is put back now instead of at the next boot.
+ExecStopPost=/usr/bin/python3 /usr/local/sbin/stream-hub-update recover --restart

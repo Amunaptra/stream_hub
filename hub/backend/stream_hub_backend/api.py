@@ -41,6 +41,10 @@ from .models import (
     HubPlaylistDraft,
     HubStreamHealthView,
     SourceRecord,
+    DeviceUpdateRecord,
+    UpdateDeviceStatus,
+    UpdateRolloutRequest,
+    UpdateRolloutResult,
     HubUrlMigrationRequest,
     StreamLibraryDraft,
     StreamLibraryDeleteRequest,
@@ -51,6 +55,7 @@ from .models import (
     StreamLibraryItem,
 )
 from .settings import HubSettings
+from .updates import MAX_PACKAGE_BYTES
 
 
 LOGGER = logging.getLogger("stream-hub")
@@ -85,6 +90,7 @@ def create_app(settings: HubSettings) -> FastAPI:
     app.state.settings = settings
     app.state.database = database
     database.command_ttl_seconds = settings.command_ttl_seconds
+    database.update_command_ttl_seconds = settings.update_command_ttl_seconds
     database.hub_url_command_ttl_seconds = settings.hub_url_command_ttl_seconds
 
     def make_session(username: str) -> str:
@@ -413,6 +419,87 @@ def create_app(settings: HubSettings) -> FastAPI:
             raise HTTPException(status_code=404, detail="device not found") from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get(
+        "/api/v1/updates",
+        response_model=list[DeviceUpdateRecord],
+        dependencies=admin,
+    )
+    def list_updates() -> list[DeviceUpdateRecord]:
+        return database.list_updates()
+
+    @app.post(
+        "/api/v1/updates",
+        response_model=DeviceUpdateRecord,
+        dependencies=admin,
+    )
+    async def upload_update(request: Request) -> DeviceUpdateRecord:
+        """The package file itself is the request body."""
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > MAX_PACKAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Paket 32 MB sınırını aşıyor")
+        data = bytearray()
+        async for chunk in request.stream():
+            data.extend(chunk)
+            if len(data) > MAX_PACKAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Paket 32 MB sınırını aşıyor")
+        try:
+            return database.add_update(bytes(data))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"Paket kabul edilmedi: {exc}") from exc
+
+    @app.delete("/api/v1/updates/{version}", status_code=204, dependencies=admin)
+    def delete_update(version: str) -> None:
+        try:
+            database.delete_update(version)
+        except DeviceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="update not found") from exc
+
+    @app.get(
+        "/api/v1/updates/{version}/devices",
+        response_model=list[UpdateDeviceStatus],
+        dependencies=admin,
+    )
+    def update_devices(version: str) -> list[UpdateDeviceStatus]:
+        try:
+            return database.update_devices(version, settings.offline_after_seconds)
+        except DeviceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="update not found") from exc
+
+    @app.post(
+        "/api/v1/updates/{version}/rollout",
+        response_model=list[UpdateRolloutResult],
+        dependencies=admin,
+    )
+    def rollout_update(version: str, request: UpdateRolloutRequest) -> list[UpdateRolloutResult]:
+        try:
+            return database.rollout_update(
+                version, request.device_ids, request.reason, settings.offline_after_seconds
+            )
+        except DeviceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="update not found") from exc
+        except PermissionError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Önce tek cihazda deneyin: henüz hiçbir cihaz {version} çalıştırmıyor "
+                "ya da ilk deneme sürüyor.",
+            ) from exc
+
+    @app.get("/api/v1/devices/{device_id}/updates/{version}/package")
+    def update_package(
+        device_id: str,
+        version: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        token = device_token(authorization)
+        try:
+            database.authenticate_device(device_id, token)
+            data = database.read_update_package(version)
+        except DeviceAuthenticationError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except DeviceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="update not found") from exc
+        return Response(content=data, media_type="application/gzip")
 
     @app.post(
         "/api/v1/fleet/hub-url",

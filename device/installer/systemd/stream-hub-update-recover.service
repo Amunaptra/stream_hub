@@ -1,0 +1,13 @@
+[Unit]
+Description=Undo a Stream Hub update that was interrupted
+Documentation=https://github.com/Amunaptra/stream_hub
+# Before the services start, so they never run a half-installed release.
+Before=stream-agent.service stream-player.service
+ConditionPathExists=/opt/stream-hub-device/update/state.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-update recover
+
+[Install]
+WantedBy=multi-user.target

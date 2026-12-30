@@ -14,6 +14,7 @@ from .settings import Settings
 from .storage import DeviceStore
 from .system import SystemController
 from .telemetry import collect_status
+from .update import UpdateClient
 
 
 LOGGER = logging.getLogger("stream-agent.heartbeat")
@@ -33,6 +34,7 @@ class HeartbeatWorker:
         self.store = store
         self.controller = controller
         self.health_monitor = health_monitor
+        self.updates = UpdateClient(settings, controller)
         self.hub_url = settings.hub_url
         self.configured_hub_url = settings.hub_url
         self._last_error: str | None = None
@@ -147,6 +149,16 @@ class HeartbeatWorker:
                 self.store.save_command_result(command.command_id, ok, message)
             elif command.command == "reboot":
                 ok, message = self.controller.reboot()
+                self.store.save_command_result(command.command_id, ok, message)
+            elif command.command == "update":
+                outcome = await self.updates.handle(
+                    client, hub_url, self.identity, command
+                )
+                if outcome is None:
+                    # The updater is at work and will restart this agent. The
+                    # Hub repeats the command until there is a result.
+                    continue
+                ok, message = outcome
                 self.store.save_command_result(command.command_id, ok, message)
             else:
                 try:

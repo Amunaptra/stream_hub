@@ -21,7 +21,7 @@ assert.ok(start > 0 && end > start);
 const context = {};
 vm.createContext(context);
 vm.runInContext(source.slice(start, end), context);
-const { formatAge, issueText, attentionIssues, deviceIssue, clockText, playerStatusLabel, commandReason, commandLine, copyPayload, sourceVerdict } = context;
+const { formatAge, issueText, attentionIssues, deviceIssue, clockText, playerStatusLabel, commandReason, commandLine, copyPayload, sourceVerdict, updateDeviceLine, formatBytes } = context;
 
 assert.equal(formatAge(null), '—');
 assert.equal(formatAge(3.4), '3 sn');
@@ -80,6 +80,26 @@ assert.equal(body.default_seconds, 45);
 assert.equal(JSON.stringify(body.streams), JSON.stringify(streams));
 assert.notEqual(body.streams[0], streams[0]);
 assert.equal(JSON.stringify(copyPayload({}, streams).audio), JSON.stringify({enabled: false, volume: 50, output: 'auto'}));
+
+assert.equal(issueText({code: 'player_frozen', detail: 'silent'}), 'Oynatıcı yanıt vermiyor');
+assert.equal(issueText({code: 'player_frozen', detail: 'stalled'}), 'Görüntü ilerlemiyor');
+assert.equal(commandLine({command: 'update', update: {version: '0.1.15'}, status: 'completed', age_seconds: 120}).title, 'Güncelleme 0.1.15 · 2 dk önce');
+
+const dev = extra => ({agent_version: '0.1.14', online: true, capable: true, on_version: false, command_status: null, command_message: null, ...extra});
+const line = extra => { const view = updateDeviceLine(dev(extra)); return [view.text, view.kind, view.selectable]; };
+assert.deepEqual(line({}), ['Sürüm 0.1.14', '', true]);
+assert.deepEqual(line({on_version: true, command_status: 'completed'}), ['Bu sürümde', 'ok', false]);
+assert.deepEqual(line({command_status: 'queued'}), ['Kuyrukta', 'info', false]);
+assert.deepEqual(line({command_status: 'delivered'}), ['Kuruluyor', 'info', false]);
+assert.deepEqual(line({command_status: 'failed', command_message: 'back on 0.1.14'}), ['Başarısız', 'bad', true]);
+assert.equal(updateDeviceLine(dev({command_status: 'failed', command_message: 'back on 0.1.14'})).note, 'back on 0.1.14');
+assert.deepEqual(line({command_status: 'expired'}), ['Süresi doldu', 'warn', true]);
+assert.deepEqual(line({capable: false, agent_version: '0.1.13'}), ['Uzaktan güncellenemez', '', false]);
+assert.ok(updateDeviceLine(dev({capable: false, agent_version: '0.1.13'})).note.includes('SSH'));
+assert.equal(updateDeviceLine(dev({online: false})).note, 'Çevrimdışı');
+assert.equal(updateDeviceLine(dev({online: false, command_status: 'queued'})).note, 'Cihaz çevrimdışı; açılınca alır');
+assert.equal(formatBytes(61234), '60 KB');
+assert.equal(formatBytes(3 * 1048576), '3.0 MB');
 console.log('health UI wording passed');
 '''
     root = Path(__file__).resolve().parents[1]

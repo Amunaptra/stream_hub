@@ -89,6 +89,7 @@ function issueText(issue) {
     case "player_service": return "Oynatıcı servisi çalışmıyor";
     case "not_playing": return playerStatusLabel(issue.detail);
     case "on_fallback": return "Yedek kaynakta";
+    case "player_frozen": return issue.detail === "silent" ? "Oynatıcı yanıt vermiyor" : "Görüntü ilerlemiyor";
     case "sources_failing": return "Kaynak yanıt vermiyor";
     case "resources": {
       const parts = (issue.detail || "").split(", ").map(item => RESOURCE_LABELS[item] || item);
@@ -118,7 +119,7 @@ function deviceIssue(device) {
   return device.approved ? null : "pending";
 }
 
-const COMMAND_LABELS = { player_restart: "Player restart", reboot: "Reboot", hub_url_change: "Hub adresi değişimi" };
+const COMMAND_LABELS = { player_restart: "Player restart", reboot: "Reboot", hub_url_change: "Hub adresi değişimi", update: "Güncelleme" };
 const COMMAND_STATUS = {
   queued: ["Kuyrukta", "info"], delivered: ["Cihaza iletildi", "info"], completed: ["Tamamlandı", "ok"],
   failed: ["Başarısız", "bad"], expired: ["Süresi doldu", "warn"],
@@ -133,7 +134,7 @@ function commandReason(choice, note) {
 function commandLine(record) {
   const [statusText, kind] = COMMAND_STATUS[record.status] || [record.status, ""];
   return {
-    title: `${COMMAND_LABELS[record.command] || record.command} · ${formatAge(record.age_seconds)} önce`,
+    title: `${COMMAND_LABELS[record.command] || record.command}${record.update ? ` ${record.update.version}` : ""} · ${formatAge(record.age_seconds)} önce`,
     statusText, kind,
     note: [record.reason, commandOutcome(record)].filter(Boolean).join(" · "),
   };
@@ -152,6 +153,21 @@ function sourceVerdict(source) {
   const reporting = source.counts.ok + source.counts.failing + source.counts.standby;
   if (source.verdict === "down" && reporting === 1) return ["Ulaşılamıyor", "bad"];
   return SOURCE_VERDICT[source.verdict] || [source.verdict, ""];
+}
+
+// What one device's row says in the update window, and whether it can be picked.
+function updateDeviceLine(item) {
+  if (item.on_version) return { text: "Bu sürümde", kind: "ok", selectable: false, note: "" };
+  if (item.command_status === "queued") return { text: "Kuyrukta", kind: "info", selectable: false, note: item.online ? "" : "Cihaz çevrimdışı; açılınca alır" };
+  if (item.command_status === "delivered") return { text: "Kuruluyor", kind: "info", selectable: false, note: "Cihaz paketi kurup oynatmayı doğruluyor" };
+  if (!item.capable) return { text: "Uzaktan güncellenemez", kind: "", selectable: false, note: `Sürüm ${item.agent_version}: önce 0.1.14 SSH ile kurulmalı` };
+  if (item.command_status === "failed") return { text: "Başarısız", kind: "bad", selectable: true, note: item.command_message || "" };
+  if (item.command_status === "expired") return { text: "Süresi doldu", kind: "warn", selectable: true, note: "Cihaz komutu zamanında almadı ya da sonucu bildirmedi" };
+  return { text: `Sürüm ${item.agent_version}`, kind: "", selectable: true, note: item.online ? "" : "Çevrimdışı" };
+}
+
+function formatBytes(bytes) {
+  return bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 const SOURCE_VERDICT = {
@@ -224,7 +240,7 @@ function renderDashboard() {
     <div class="shell">
       <header class="topbar"><div class="topbar-inner">
         <div class="brand"><span class="brand-mark"></span><span>Stream Hub</span></div>
-        <div class="top-actions"><button class="btn ghost" id="sources">Kaynaklar</button><button class="btn ghost" id="streamLibrary">Yayın kütüphanesi</button><button class="btn ghost" id="hubMigration">Hub adresi</button><button class="btn ghost" id="refresh">Yenile</button><button class="btn ghost" id="account">Hesap</button><button class="btn ghost" id="logout">Çıkış</button></div>
+        <div class="top-actions"><button class="btn ghost" id="sources">Kaynaklar</button><button class="btn ghost" id="streamLibrary">Yayın kütüphanesi</button><button class="btn ghost" id="updates">Güncellemeler</button><button class="btn ghost" id="hubMigration">Hub adresi</button><button class="btn ghost" id="refresh">Yenile</button><button class="btn ghost" id="account">Hesap</button><button class="btn ghost" id="logout">Çıkış</button></div>
       </div></header>
       <main class="content">
         <div class="eyebrow">Merkezi yayın kontrolü</div>
@@ -238,6 +254,7 @@ function renderDashboard() {
   document.querySelector("#refresh").onclick = () => loadDevices(true);
   document.querySelector("#sources").onclick = openSources;
   document.querySelector("#streamLibrary").onclick = openStreamLibrary;
+  document.querySelector("#updates").onclick = openUpdates;
   document.querySelector("#hubMigration").onclick = openHubMigration;
   document.querySelector("#account").onclick = openAccount;
   document.querySelector("#logout").onclick = async () => { await api("/api/v1/session", { method: "DELETE" }); renderLogin(); };
@@ -442,6 +459,99 @@ async function openSources() {
   });
   if (!sources.length) list.append(el("div", "empty compact", "Onaylı cihazlarda etkin kaynak yok."));
   card.append(list); backdrop.append(card); document.body.append(backdrop);
+}
+
+async function openUpdates() {
+  const backdrop = el("div", "library-backdrop");
+  const card = el("section", "library-card");
+  const head = el("div", "drawer-head");
+  const title = el("div"); title.append(el("div", "eyebrow", "Cihaz yazılımı"), el("h2", "", "Güncellemeler"));
+  const close = el("button", "btn ghost", "Kapat");
+  let timer = null; let selected = null;
+  const dismiss = () => { clearInterval(timer); backdrop.remove(); };
+  close.onclick = dismiss; head.append(title, close); card.append(head);
+  card.append(el("div", "notice", "Yeni sürüm önce tek cihaza gönderilir; o cihaz yeni sürümü çalıştırmadan diğerlerine gönderilemez. Cihaz güncellemeden sonra oynatmayı doğrulayamazsa kendiliğinden eski sürüme döner. Güncelleme sırasında ekran birkaç saniye kararır."));
+  const uploadRow = el("div", "library-import");
+  const file = document.createElement("input"); file.type = "file"; file.accept = ".gz,.tgz,application/gzip";
+  const upload = el("button", "btn", "Paketi yükle");
+  uploadRow.append(file, upload); card.append(uploadRow);
+  const packages = el("div", "library-list");
+  const devicesTitle = el("h3", "update-devices-title", "");
+  const devices = el("div", "library-choices");
+  const send = el("button", "btn primary", "Seçili cihazlara gönder"); send.hidden = true;
+  card.append(packages, devicesTitle, devices, send);
+
+  async function showDevices() {
+    if (!selected) { devicesTitle.textContent = ""; devices.replaceChildren(); send.hidden = true; return; }
+    let rows;
+    try { rows = await api(`/api/v1/updates/${encodeURIComponent(selected)}/devices`); }
+    catch (error) { selected = null; return showDevices(); }
+    const picked = new Set([...devices.querySelectorAll("input:checked")].map(input => input.dataset.id));
+    devicesTitle.textContent = `${selected} sürümü için cihazlar`;
+    devices.replaceChildren();
+    rows.forEach(item => {
+      const view = updateDeviceLine(item);
+      const label = el("label", `library-choice update-choice${view.selectable ? "" : " disabled"}`);
+      const input = document.createElement("input"); input.type = "checkbox"; input.dataset.id = item.device_id;
+      input.disabled = !view.selectable; input.checked = view.selectable && picked.has(item.device_id);
+      const info = el("span", "library-info"); info.append(el("strong", "", item.name));
+      if (view.note) info.append(el("span", "", view.note));
+      label.append(input, info, badge(view.text, view.kind)); devices.append(label);
+    });
+    if (!rows.length) devices.append(el("div", "empty compact", "Onaylı cihaz yok."));
+    send.hidden = !rows.length;
+  }
+
+  async function showPackages() {
+    let items;
+    try { items = await api("/api/v1/updates"); }
+    catch (error) { toast(`Güncellemeler alınamadı: ${error.message}`); return; }
+    packages.replaceChildren();
+    items.forEach(item => {
+      const row = el("div", "source-row");
+      const info = el("span", "library-info");
+      info.append(el("strong", "", `Sürüm ${item.version}`), el("span", "", `${formatBytes(item.size)} · ${item.file_count} dosya · SHA-256 ${item.sha256.slice(0, 12)}…${item.commit ? ` · commit ${item.commit.slice(0, 7)}` : ""}`));
+      const usage = el("span", "source-usage", `${item.devices_on_version}/${item.devices_total} cihaz bu sürümde`);
+      const rowActions = el("span", "actions");
+      const choose = el("button", `btn${selected === item.version ? " primary" : ""}`, "Cihazlar");
+      choose.onclick = async () => { selected = item.version; await showPackages(); await showDevices(); };
+      const remove = el("button", "btn danger", "Sil");
+      remove.onclick = async () => {
+        if (!confirm(`${item.version} paketi Hub'dan silinsin mi? Cihazlardaki kurulu sürüm değişmez.`)) return;
+        try { await api(`/api/v1/updates/${encodeURIComponent(item.version)}`, { method: "DELETE" }); if (selected === item.version) selected = null; await showPackages(); await showDevices(); }
+        catch (error) { toast(`Silinemedi: ${error.message}`); }
+      };
+      rowActions.append(choose, remove); row.append(info, usage, rowActions); packages.append(row);
+    });
+    if (!items.length) packages.append(el("div", "empty compact", "Yüklü güncelleme paketi yok."));
+  }
+
+  upload.onclick = async () => {
+    if (!file.files.length) { toast("Önce paket dosyasını seçin"); return; }
+    upload.disabled = true;
+    try {
+      const saved = await api("/api/v1/updates", { method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: file.files[0] });
+      toast(`Sürüm ${saved.version} paketi yüklendi`); file.value = ""; selected = saved.version;
+      await showPackages(); await showDevices();
+    } catch (error) { toast(error.message); }
+    finally { upload.disabled = false; }
+  };
+  send.onclick = async () => {
+    const ids = [...devices.querySelectorAll("input:checked")].map(input => input.dataset.id);
+    if (!ids.length) { toast("Önce cihaz seçin"); return; }
+    if (!confirm(`${ids.length} cihaz ${selected} sürümüne güncellenecek. Devam edilsin mi?`)) return;
+    send.disabled = true;
+    try {
+      const results = await api(`/api/v1/updates/${encodeURIComponent(selected)}/rollout`, { method: "POST", body: JSON.stringify({ device_ids: ids }) });
+      const refused = results.filter(item => !item.ok);
+      toast(refused.length ? `${results.length - refused.length} cihaza gönderildi, ${refused.length} cihaz atlandı` : `${results.length} cihaza gönderildi`);
+      devices.querySelectorAll("input:checked").forEach(input => { input.checked = false; });
+    } catch (error) { toast(error.message); }
+    finally { send.disabled = false; await showPackages(); await showDevices(); }
+  };
+  backdrop.append(card); document.body.append(backdrop);
+  await showPackages();
+  timer = setInterval(async () => { if (!document.body.contains(backdrop)) { clearInterval(timer); return; } if (selected) { await showPackages(); await showDevices(); } }, 5000);
 }
 
 function devicePicker({ eyebrow, heading, notice, exclude, multiple, actionLabel, onChoose }) {

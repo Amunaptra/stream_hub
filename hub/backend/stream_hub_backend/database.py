@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import sqlite3
 import uuid
@@ -9,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .health import classify_streams, evaluate_device, parse_moment, summarize_sources
+from .updates import inspect_package, update_capable, version_tuple
 from .models import (
     DeviceHealth,
     DeviceRecord,
@@ -18,6 +20,10 @@ from .models import (
     HubPlaylistConfig,
     HubPlaylistDraft,
     HubStreamHealthView,
+    HubUpdateSpec,
+    DeviceUpdateRecord,
+    UpdateDeviceStatus,
+    UpdateRolloutResult,
     SourceRecord,
     StreamLibraryDraft,
     StreamLibraryItem,
@@ -59,9 +65,11 @@ def _streams_of(config_json: str | None) -> list[dict[str, object]]:
 class HubDatabase:
     command_ttl_seconds = 600
     hub_url_command_ttl_seconds = 86_400
+    update_command_ttl_seconds = 1_800
 
     def __init__(self, path: Path):
         self.path = path
+        self.updates_dir = path.parent / "updates"
 
     def connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,6 +160,18 @@ class HubDatabase:
                 connection.execute("ALTER TABLE commands ADD COLUMN command_payload TEXT")
             if "reason" not in command_columns:
                 connection.execute("ALTER TABLE commands ADD COLUMN reason TEXT")
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS device_updates (
+                    version TEXT PRIMARY KEY,
+                    sha256 TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    file_count INTEGER NOT NULL,
+                    commit_id TEXT,
+                    uploaded_at TEXT NOT NULL
+                )
+                """
+            )
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS stream_health (
@@ -604,12 +624,19 @@ class HubDatabase:
             )
 
     def _command_ttl(self, command: str) -> timedelta:
-        seconds = (
-            self.hub_url_command_ttl_seconds
-            if command == "hub_url_change"
-            else self.command_ttl_seconds
-        )
+        seconds = {
+            "hub_url_change": self.hub_url_command_ttl_seconds,
+            "update": self.update_command_ttl_seconds,
+        }.get(command, self.command_ttl_seconds)
         return timedelta(seconds=seconds)
+
+    @staticmethod
+    def _payload(row: sqlite3.Row) -> dict[str, object]:
+        try:
+            payload = json.loads(row["command_payload"]) if row["command_payload"] else {}
+        except ValueError:
+            payload = {}
+        return payload if isinstance(payload, dict) else {}
 
     def _expire_commands(self, connection: sqlite3.Connection, device_id: str) -> None:
         """Drop commands the device did not act on in time.
@@ -651,9 +678,15 @@ class HubDatabase:
         command: str,
         hub_url: str | None = None,
         reason: str | None = None,
+        update: HubUpdateSpec | None = None,
     ) -> HubCommandRecord:
         now = datetime.now(timezone.utc)
         command_id = uuid.uuid4().hex
+        payload: dict[str, object] = {}
+        if hub_url:
+            payload["hub_url"] = hub_url
+        if update:
+            payload["update"] = update.model_dump()
         with self.connect() as connection:
             self.require_approved(device_id, connection)
             connection.execute(
@@ -667,7 +700,7 @@ class HubDatabase:
                     command_id,
                     device_id,
                     command,
-                    json.dumps({"hub_url": hub_url}) if hub_url else None,
+                    json.dumps(payload) if payload else None,
                     now.isoformat(),
                     reason,
                 ),
@@ -677,6 +710,7 @@ class HubDatabase:
             device_id=device_id,
             command=command,
             hub_url=hub_url,
+            update=update,
             status="queued",
             created_at=now,
             reason=reason,
@@ -707,7 +741,8 @@ class HubDatabase:
             HubCommand(
                 command_id=row["command_id"],
                 command=row["command"],
-                hub_url=(json.loads(row["command_payload"]).get("hub_url") if row["command_payload"] else None),
+                hub_url=self._payload(row).get("hub_url"),
+                update=self._payload(row).get("update"),
                 created_at=datetime.fromisoformat(row["created_at"]),
             )
             for row in rows
@@ -748,7 +783,8 @@ class HubDatabase:
                 command_id=row["command_id"],
                 device_id=row["device_id"],
                 command=row["command"],
-                hub_url=(json.loads(row["command_payload"]).get("hub_url") if row["command_payload"] else None),
+                hub_url=self._payload(row).get("hub_url"),
+                update=self._payload(row).get("update"),
                 status=row["status"],
                 reason=row["reason"],
                 expires_at=datetime.fromisoformat(row["created_at"])
@@ -767,6 +803,175 @@ class HubDatabase:
             )
             for row in rows
         ]
+
+    # --- device updates ----------------------------------------------------
+
+    def update_package_path(self, version: str) -> Path:
+        return self.updates_dir / f"stream-hub-device-{version}.tar.gz"
+
+    def _update_record(self, row: sqlite3.Row, versions: list[str]) -> DeviceUpdateRecord:
+        return DeviceUpdateRecord(
+            version=row["version"],
+            sha256=row["sha256"],
+            size=row["size"],
+            file_count=row["file_count"],
+            commit=row["commit_id"],
+            uploaded_at=datetime.fromisoformat(row["uploaded_at"]),
+            devices_on_version=sum(1 for version in versions if version == row["version"]),
+            devices_total=len(versions),
+        )
+
+    def add_update(self, data: bytes) -> DeviceUpdateRecord:
+        """Store a package. Raises ValueError when it is not a usable one."""
+        info = inspect_package(data)
+        self.updates_dir.mkdir(parents=True, exist_ok=True)
+        target = self.update_package_path(info["version"])
+        temporary = target.with_suffix(".part")
+        temporary.write_bytes(data)
+        with self.connect() as connection:
+            existing = connection.execute(
+                "SELECT sha256 FROM device_updates WHERE version = ?", (info["version"],)
+            ).fetchone()
+            if existing and existing["sha256"] != info["sha256"]:
+                temporary.unlink(missing_ok=True)
+                raise ValueError(
+                    f"a different package is already stored as {info['version']}; delete it first"
+                )
+            os.replace(temporary, target)
+            connection.execute(
+                """
+                INSERT INTO device_updates (version, sha256, size, file_count, commit_id, uploaded_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(version) DO NOTHING
+                """,
+                (
+                    info["version"], info["sha256"], info["size"], info["file_count"],
+                    info["commit"], datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+        return self.get_update(info["version"])
+
+    def list_updates(self) -> list[DeviceUpdateRecord]:
+        with self.connect() as connection:
+            rows = connection.execute("SELECT * FROM device_updates").fetchall()
+            versions = [
+                row["agent_version"]
+                for row in connection.execute("SELECT agent_version FROM devices WHERE approved = 1")
+            ]
+        records = [self._update_record(row, versions) for row in rows]
+        return sorted(records, key=lambda item: version_tuple(item.version) or (0, 0, 0), reverse=True)
+
+    def get_update(self, version: str) -> DeviceUpdateRecord:
+        for record in self.list_updates():
+            if record.version == version:
+                return record
+        raise DeviceNotFoundError(version)
+
+    def delete_update(self, version: str) -> None:
+        with self.connect() as connection:
+            cursor = connection.execute("DELETE FROM device_updates WHERE version = ?", (version,))
+        if cursor.rowcount == 0:
+            raise DeviceNotFoundError(version)
+        self.update_package_path(version).unlink(missing_ok=True)
+
+    def read_update_package(self, version: str) -> bytes:
+        """Package bytes, checked against the digest recorded at upload."""
+        record = self.get_update(version)
+        try:
+            data = self.update_package_path(version).read_bytes()
+        except OSError as exc:
+            raise DeviceNotFoundError(version) from exc
+        if hashlib.sha256(data).hexdigest() != record.sha256:
+            raise DeviceNotFoundError(version)
+        return data
+
+    def _update_commands(
+        self, connection: sqlite3.Connection, version: str
+    ) -> dict[str, sqlite3.Row]:
+        """Latest update command for this version, per device."""
+        latest: dict[str, sqlite3.Row] = {}
+        rows = connection.execute(
+            "SELECT * FROM commands WHERE command = 'update' ORDER BY created_at"
+        ).fetchall()
+        for row in rows:
+            spec = self._payload(row).get("update")
+            if isinstance(spec, dict) and spec.get("version") == version:
+                latest[row["device_id"]] = row
+        return latest
+
+    def update_devices(self, version: str, offline_after_seconds: int) -> list[UpdateDeviceStatus]:
+        self.get_update(version)
+        now = datetime.now(timezone.utc)
+        with self.connect() as connection:
+            devices = connection.execute(
+                "SELECT device_id, hostname, display_name, agent_version, last_seen "
+                "FROM devices WHERE approved = 1"
+            ).fetchall()
+            for device in devices:
+                self._expire_commands(connection, device["device_id"])
+            commands = self._update_commands(connection, version)
+        result = []
+        for device in devices:
+            command = commands.get(device["device_id"])
+            result.append(
+                UpdateDeviceStatus(
+                    device_id=device["device_id"],
+                    name=device["display_name"] or device["hostname"],
+                    agent_version=device["agent_version"],
+                    online=(now - datetime.fromisoformat(device["last_seen"])).total_seconds()
+                    <= offline_after_seconds,
+                    capable=update_capable(device["agent_version"]),
+                    on_version=device["agent_version"] == version,
+                    command_status=command["status"] if command else None,
+                    command_age_seconds=round(
+                        (now - datetime.fromisoformat(command["created_at"])).total_seconds(), 1
+                    )
+                    if command
+                    else None,
+                    command_message=command["result_message"] if command else None,
+                )
+            )
+        return sorted(result, key=lambda item: item.name.casefold())
+
+    def rollout_update(
+        self, version: str, device_ids: list[str], reason: str | None, offline_after_seconds: int
+    ) -> list[UpdateRolloutResult]:
+        """Queue the update for the chosen devices.
+
+        Until one device runs the release, only one device may be given it: a
+        release is tried on a single screen before it reaches the rest.
+        """
+        record = self.get_update(version)
+        states = {item.device_id: item for item in self.update_devices(version, offline_after_seconds)}
+        chosen = list(dict.fromkeys(device_ids))
+        refused: dict[str, str] = {}
+        for device_id in chosen:
+            state = states.get(device_id)
+            if state is None:
+                refused[device_id] = "device is unknown or not approved"
+            elif state.on_version:
+                refused[device_id] = f"already on {version}"
+            elif not state.capable:
+                refused[device_id] = "needs 0.1.14 installed over SSH before it can update remotely"
+            elif state.command_status in ("queued", "delivered"):
+                refused[device_id] = "an update to this release is already under way"
+        eligible = [device_id for device_id in chosen if device_id not in refused]
+        proven = any(item.on_version for item in states.values())
+        trying = any(item.command_status in ("queued", "delivered") for item in states.values())
+        if not proven and (len(eligible) > 1 or (eligible and trying)):
+            raise PermissionError(
+                f"no device runs {version} yet: send it to one device and wait for the result first"
+            )
+        spec = HubUpdateSpec(version=record.version, sha256=record.sha256, size=record.size)
+        results = []
+        for device_id in chosen:
+            name = states[device_id].name if device_id in states else device_id
+            if device_id in refused:
+                results.append(UpdateRolloutResult(device_id=device_id, name=name, ok=False, detail=refused[device_id]))
+                continue
+            self.enqueue_command(device_id, "update", None, reason, update=spec)
+            results.append(UpdateRolloutResult(device_id=device_id, name=name, ok=True, detail="queued"))
+        return results
 
     def enqueue_hub_url_change_all(self, hub_url: str) -> list[HubCommandRecord]:
         with self.connect() as connection:

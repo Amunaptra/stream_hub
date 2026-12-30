@@ -1,0 +1,92 @@
+"""What the device installer puts in place for remote updates."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+INSTALLER = ROOT / "device" / "installer"
+SETUP = (INSTALLER / "update" / "install_updater.sh").read_text(encoding="utf-8")
+
+
+def test_agent_may_start_the_updater_and_nothing_else() -> None:
+    rules = [line for line in SETUP.splitlines() if "NOPASSWD" in line]
+
+    assert len(rules) == 1
+    assert rules[0].strip().rstrip("\\").strip() == (
+        "'stream-agent ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block stream-hub-update.service'"
+    )
+    assert 'visudo -cf "${candidate}"' in SETUP, "a broken rule must never be installed"
+
+
+def test_agent_asks_for_exactly_the_command_it_is_allowed() -> None:
+    from stream_agent.settings import Settings
+    from stream_agent.system import SystemController
+
+    calls = []
+
+    class Recorder(SystemController):
+        @staticmethod
+        def _run(command, timeout=10):
+            calls.append(command)
+
+            class Done:
+                returncode, stdout, stderr = 0, "", ""
+
+            return Done()
+
+    ok, _ = Recorder(Settings(data_dir=Path("data"), runtime_dir=Path("run"))).start_update()
+
+    assert ok
+    allowed = next(line for line in SETUP.splitlines() if "NOPASSWD" in line).split("NOPASSWD: ")[1].split("'")[0]
+    assert " ".join(calls[0][2:]) == allowed.replace("/usr/bin/systemctl", "systemctl")
+    assert calls[0][:2] == ["sudo", "-n"]
+
+
+def test_package_inbox_is_writable_by_the_agent_but_the_work_area_is_not() -> None:
+    assert 'install -d -o root -g "${SHARED_GROUP}" -m 2770 "${DATA_DIR}/update"' in SETUP
+    assert 'install -d -o root -g root -m 0755 "${INSTALL_ROOT}/update"' in SETUP
+
+
+def test_updater_is_installed_outside_the_tree_it_replaces() -> None:
+    assert "/usr/local/sbin/stream-hub-update" in SETUP
+    for unit in ("stream-hub-update.service", "stream-hub-update-recover.service"):
+        assert f"/etc/systemd/system/{unit}" in SETUP
+        assert "ExecStart=/usr/bin/python3 /usr/local/sbin/stream-hub-update" in (INSTALLER / "systemd" / unit).read_text()
+
+
+def test_interrupted_update_is_undone_before_the_services_start() -> None:
+    unit = (INSTALLER / "systemd" / "stream-hub-update-recover.service").read_text()
+
+    assert "Before=stream-agent.service stream-player.service" in unit
+    assert "ConditionPathExists=/opt/stream-hub-device/update/state.json" in unit
+    assert "WantedBy=multi-user.target" in unit
+    assert "systemctl enable stream-hub-update-recover.service" in SETUP
+
+
+def test_update_service_runs_only_on_request_and_has_time_to_roll_back() -> None:
+    unit = (INSTALLER / "systemd" / "stream-hub-update.service").read_text()
+
+    assert "ConditionPathExists=/etc/stream-hub/update/request.json" in unit
+    assert "[Install]" not in unit, "never started at boot"
+    assert "ExecStopPost=/usr/bin/python3 /usr/local/sbin/stream-hub-update recover --restart" in unit
+    timeout = int(next(line for line in unit.splitlines() if line.startswith("TimeoutStartSec=")).split("=")[1])
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("upd_for_timeout", INSTALLER / "update" / "stream_hub_update.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    assert timeout >= module.VERIFY_TIMEOUT_SECONDS + module.ROLLBACK_VERIFY_SECONDS + 180
+
+
+def test_full_install_sets_up_remote_update() -> None:
+    install = (INSTALLER / "install.sh").read_text(encoding="utf-8")
+
+    assert 'bash "${SOURCE_ROOT}/device/installer/update/install_updater.sh"' in install
+
+
+def test_installer_scripts_keep_unix_line_endings() -> None:
+    for path in (INSTALLER / "update" / "install_updater.sh", INSTALLER / "update" / "stream_hub_update.py",
+                 INSTALLER / "install.sh"):
+        assert b"\r\n" not in path.read_bytes(), path.name

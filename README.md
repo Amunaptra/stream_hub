@@ -15,6 +15,13 @@ Stream Hub, ağdaki Odroid tabanlı HLS, RTMP, RTSP ve UDP/RTP multicast yayın 
 
 Sistem 15 Odroid cihazını merkezi olarak yönetmek üzere tasarlanmıştır. Cihazlar Hub olmasa da son geçerli oynatma listesiyle bağımsız çalışmaya devam eder.
 
+## v0.1.14 — uzaktan güncelleme ve ilerleme sayacı
+
+Cihaz yazılımı panelden güncellenebilir; doğrulanamayan sürüm cihazda
+kendiliğinden geri alınır. Oynatıcı ilerlemesini bildirir, Hub donmuş
+oynatıcıyı ayırt eder. Ayrıntılar ve sınırlar:
+[v0.1.14 sürüm notları](docs/releases/v0.1.14.md).
+
 ## v0.1.12 — öncelikli yayın kararlılığı
 
 MPV sorguları artık istek kimliğiyle eşleştirilir; araya giren olay bildirimleri

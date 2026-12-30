@@ -20,6 +20,8 @@ class HubSettings:
     # instead of running whenever the device happens to come back.
     command_ttl_seconds: int = 600
     hub_url_command_ttl_seconds: int = 86_400
+    # Download, install, verification and a possible rollback fit well inside.
+    update_command_ttl_seconds: int = 1_800
 
     @classmethod
     def from_env(cls) -> "HubSettings":
@@ -49,5 +51,8 @@ class HubSettings:
             ),
             hub_url_command_ttl_seconds=max(
                 30, int(os.environ.get("STREAM_HUB_HUB_URL_COMMAND_TTL", "86400"))
+            ),
+            update_command_ttl_seconds=max(
+                600, int(os.environ.get("STREAM_HUB_UPDATE_COMMAND_TTL", "1800"))
             ),
         )

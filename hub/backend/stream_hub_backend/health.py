@@ -18,6 +18,9 @@ from datetime import datetime, timezone
 from typing import Any
 
 # A status the player passes through while changing streams is not a fault.
+# The player reports progress every 5 s while a source is on screen.
+PLAYER_SILENT_SECONDS = 45.0
+PLAYBACK_STALLED_SECONDS = 15.0
 TRANSIENT_GRACE_SECONDS = 30.0
 # The Hub hands a new playlist over on the next heartbeat; give it a few.
 CONFIG_SYNC_GRACE_SECONDS = 60.0
@@ -155,8 +158,19 @@ def evaluate_device(
             if settled:
                 level = "bad" if player_status in {"reconnecting", "stopped"} else "warn"
                 add("not_playing", level, player_status)
-        elif player.get("source_role") == "fallback":
-            add("on_fallback", "warn", player.get("stream_id"))
+        else:
+            # Devices from 0.1.14 on say how playback is moving. "playing" with
+            # a silent or motionless player is a frozen picture.
+            progress = player.get("progress") if isinstance(player.get("progress"), dict) else None
+            if progress:
+                silent_for = age_now(reported_at, progress.get("at"), since_heartbeat)
+                stalled = progress.get("stalled_seconds")
+                if silent_for is not None and silent_for >= PLAYER_SILENT_SECONDS:
+                    add("player_frozen", "bad", "silent")
+                elif isinstance(stalled, (int, float)) and stalled >= PLAYBACK_STALLED_SECONDS:
+                    add("player_frozen", "warn", "stalled")
+            if player.get("source_role") == "fallback":
+                add("on_fallback", "warn", player.get("stream_id"))
 
         failing = [item["id"] for item in classified if item["state"] == "failing"]
         if failing:
