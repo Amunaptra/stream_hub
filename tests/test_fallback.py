@@ -63,6 +63,7 @@ def rig(monkeypatch):
     class Player:
         def __init__(self): self.loads = []; self.restarts = 0
         def load(self, stream): self.loads.append(stream); return 1
+        def is_playing(self, url): return False
         def get_property(self, name): return False
         def restart(self): self.restarts += 1
 
