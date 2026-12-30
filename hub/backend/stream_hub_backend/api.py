@@ -39,7 +39,7 @@ from .models import (
     HubHeartbeatResponse,
     HubPlaylistConfig,
     HubPlaylistDraft,
-    HubStreamHealth,
+    HubStreamHealthView,
     HubUrlMigrationRequest,
     StreamLibraryDraft,
     StreamLibraryDeleteRequest,
@@ -293,10 +293,10 @@ def create_app(settings: HubSettings) -> FastAPI:
 
     @app.get(
         "/api/v1/devices/{device_id}/stream-health",
-        response_model=list[HubStreamHealth],
+        response_model=list[HubStreamHealthView],
         dependencies=admin,
     )
-    def stream_health(device_id: str) -> list[HubStreamHealth]:
+    def stream_health(device_id: str) -> list[HubStreamHealthView]:
         try:
             return database.stream_health(device_id)
         except DeviceNotFoundError as exc:

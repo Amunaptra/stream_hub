@@ -61,13 +61,60 @@ function formatUptime(seconds) {
   return days ? `${days}g ${hours}s` : `${hours}s`;
 }
 
+function formatAge(seconds) {
+  if (seconds === null || seconds === undefined) return "—";
+  const value = Math.max(0, Math.round(seconds));
+  if (value < 90) return `${value} sn`;
+  if (value < 5400) return `${Math.round(value / 60)} dk`;
+  if (value < 129600) return `${Math.round(value / 3600)} sa`;
+  return `${Math.round(value / 86400)} gün`;
+}
+
+const PLAYER_STATUS_LABELS = {
+  playing: "Oynatıyor", starting: "Başlatılıyor", reconnecting: "Yeniden bağlanıyor",
+  idle: "Oynatacak yayın yok", stopped: "Durdu", unknown: "Durum bilinmiyor",
+};
+const RESOURCE_LABELS = { disk: "disk dolu", temperature: "sıcaklık yüksek", logs: "günlük alanı dolu" };
+
+function playerStatusLabel(status) {
+  return PLAYER_STATUS_LABELS[status] || status || "Durum bilinmiyor";
+}
+
+// The Hub decides what counts as a problem; the panel only words it.
+function issueText(issue) {
+  switch (issue.code) {
+    case "offline": return "Çevrimdışı";
+    case "pending_approval": return "Onay bekliyor";
+    case "player_service": return "Oynatıcı servisi çalışmıyor";
+    case "not_playing": return playerStatusLabel(issue.detail);
+    case "on_fallback": return "Yedek kaynakta";
+    case "sources_failing": return "Kaynak yanıt vermiyor";
+    case "resources": {
+      const parts = (issue.detail || "").split(", ").map(item => RESOURCE_LABELS[item] || item);
+      const text = parts.join(", ");
+      return text ? text.charAt(0).toUpperCase() + text.slice(1) : "Donanım uyarısı";
+    }
+    case "config_failed": return "Liste uygulanamadı";
+    case "config_waiting": return "Liste cihaza ulaşmadı";
+    case "clock": return "Cihaz saati yanlış";
+    default: return issue.code;
+  }
+}
+
+function attentionIssues(device) {
+  return (device.health?.issues || []).filter(issue => issue.level !== "info");
+}
+
+function clockText(offsetSeconds) {
+  if (offsetSeconds === null || offsetSeconds === undefined) return "—";
+  if (Math.abs(offsetSeconds) < 120) return "Doğru";
+  return `${formatAge(Math.abs(offsetSeconds))} ${offsetSeconds < 0 ? "geride" : "ileride"}`;
+}
+
 function deviceIssue(device) {
-  if (!device.online) return "offline";
-  if (!device.approved) return "pending";
-  if (device.player_service !== "active") return "player";
-  if (device.disk_percent >= 90 || (device.temperature_c ?? 0) >= 80 || device.log_usage_bytes >= 900 * 1024 * 1024) return "health";
-  if (["pending", "delivered", "failed"].includes(device.config_sync_status)) return "sync";
-  return null;
+  const issue = attentionIssues(device)[0];
+  if (issue) return issue.code;
+  return device.approved ? null : "pending";
 }
 
 function deviceName(device) {
@@ -441,11 +488,15 @@ function renderDeviceList() {
     const name = el("td"); name.append(el("div", "device-name", deviceName(device)), el("div", "device-id", `${device.hostname} · ${device.device_id}`));
     const statusCell = el("td"); statusCell.append(device.online ? badge("Online", "ok") : badge("Offline", "bad"));
     if (!device.approved) statusCell.append(document.createTextNode(" "), badge("Onay bekliyor", "warn"));
+    if (!device.online) statusCell.append(el("div", "device-id", `Son temas ${formatAge(device.health?.seconds_since_heartbeat)} önce`));
     const stream = el("td", "stream-name", device.current_stream_id || "—");
     if (device.current_source_role) stream.append(el("div", "", device.current_source_role === "fallback" ? "Yedek kaynak" : "Ana kaynak"));
-    const health = el("td");
-    const healthBad = device.disk_percent >= 90 || (device.temperature_c ?? 0) >= 80;
-    health.append(badge(healthBad ? "Kritik" : `${device.disk_percent.toFixed(0)}% disk`, healthBad ? "bad" : "ok"));
+    const health = el("td", "health-cell");
+    const problems = device.online ? attentionIssues(device) : [];
+    problems.slice(0, 2).forEach(issue => health.append(badge(issueText(issue), issue.level === "bad" ? "bad" : "warn")));
+    if (problems.length > 2) health.append(badge(`+${problems.length - 2}`, "warn"));
+    if (!problems.length) health.append(badge(device.online ? "Sorun yok" : "Bilinmiyor", device.online ? "ok" : ""));
+    if (device.online && device.health?.streams_standby) health.append(el("div", "device-id", `${device.health.streams_standby} öncelikli kaynak beklemede`));
     const sync = el("td");
     const syncText = device.config_sync_status || "reported";
     sync.append(badge(syncText, syncText === "failed" ? "bad" : syncText === "applied" ? "ok" : "info"));
@@ -493,12 +544,18 @@ function streamHealthView(stream, health) {
     wrap.append(badge("Kontrol bekliyor"));
     return wrap;
   }
-  wrap.append(badge(health.ok ? "Sağlıklı" : "Hatalı", health.ok ? "ok" : "bad"));
-  const details = health.ok
-    ? `${health.status_code ?? "—"} · ${health.latency_ms} ms`
-    : `${health.status_code ?? "—"} · ${health.error || "Kaynak yanıt vermiyor"}`;
-  const checked = new Date(health.checked_at).toLocaleTimeString("tr-TR", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  wrap.append(el("small", "", details), el("small", "", `Son kontrol ${checked}`));
+  const view = {
+    ok: ["Sağlıklı", "ok"], failing: ["Hatalı", "bad"],
+    standby: ["Beklemede", "info"], stale: ["Kontrol eski", "warn"],
+  }[health.state] || (health.ok ? ["Sağlıklı", "ok"] : ["Hatalı", "bad"]);
+  wrap.append(badge(view[0], view[1]));
+  const details = health.state === "standby"
+    ? "Öncelikli kaynak şu an yayında değil"
+    : health.ok
+      ? `${health.status_code ?? "—"} · ${health.latency_ms} ms`
+      : `${health.status_code ?? "—"} · ${health.error || "Kaynak yanıt vermiyor"}`;
+  // The device clock may be months off; the Hub works the age out itself.
+  wrap.append(el("small", "", details), el("small", "", `Son kontrol ${formatAge(health.age_seconds)} önce`));
   return wrap;
 }
 
@@ -562,9 +619,24 @@ function renderDrawer() {
     detailStat("Log kullanımı", formatBytes(device.log_usage_bytes)),
     detailStat("Uptime", formatUptime(device.uptime_seconds)),
     detailStat("Player", device.player_service),
-    detailStat("Revision", `${device.config_revision} → ${device.desired_revision ?? device.config_revision}`)
+    detailStat("Revision", `${device.config_revision} → ${device.desired_revision ?? device.config_revision}`),
+    detailStat("Son temas", `${formatAge(device.health?.seconds_since_heartbeat)} önce`),
+    detailStat("Oynatıcı durumu", `${playerStatusLabel(device.health?.player_status)} · ${formatAge(device.health?.player_state_age_seconds)} önce yazıldı`),
+    detailStat("Cihaz saati", clockText(device.health?.clock_offset_seconds)),
+    detailStat("Ajan sürümü", device.agent_version)
   );
   drawer.append(grid);
+  const problems = device.online ? attentionIssues(device) : [];
+  if (problems.length) {
+    const issueBox = el("div", "issue-list");
+    problems.forEach(issue => {
+      const line = el("div", "issue-line");
+      line.append(badge(issueText(issue), issue.level === "bad" ? "bad" : "warn"));
+      if (issue.code === "sources_failing" || issue.code === "on_fallback") line.append(el("small", "", issue.detail || ""));
+      issueBox.append(line);
+    });
+    drawer.append(issueBox);
+  }
   if (!device.approved) {
     const notice = el("div", "notice", "Bu cihaz otomatik keşfedildi. Config veya sistem komutu göndermeden önce cihazı onaylayın.");
     const approve = el("button", "btn primary", "Cihazı onayla"); approve.style.marginTop = "10px";
@@ -588,10 +660,11 @@ function renderDrawer() {
   drawer.append(audioSection);
   const playlistSection = el("section", "section");
   const sectionTitle = el("div", "section-title"); sectionTitle.append(el("h3", "", "Oynatma listesi"));
-  const healthyCount = streamHealth.filter(item => item.ok).length;
-  const unhealthyCount = streamHealth.filter(item => !item.ok).length;
+  const countState = name => streamHealth.filter(item => item.state === name).length;
+  const healthyCount = countState("ok"), unhealthyCount = countState("failing"), standbyCount = countState("standby");
   const healthSummary = el("div", "playlist-health-summary");
   healthSummary.append(badge(`${healthyCount} sağlıklı`, "ok"), badge(`${unhealthyCount} hatalı`, unhealthyCount ? "bad" : ""));
+  if (standbyCount) healthSummary.append(badge(`${standbyCount} beklemede`, "info"));
   sectionTitle.append(healthSummary);
   const actions = el("div", "actions"); const add = el("button", "btn", "+ Yayın"); const addLibrary = el("button", "btn", "+ Kütüphaneden"); const send = el("button", "btn primary", "Kaydet ve gönder");
   actions.append(add, addLibrary, send); sectionTitle.append(actions); playlistSection.append(sectionTitle);
