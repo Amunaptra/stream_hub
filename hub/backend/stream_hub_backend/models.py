@@ -243,6 +243,27 @@ class DeviceHealth(BaseModel):
     streams: list[DeviceStreamState] = Field(default_factory=list)
 
 
+class SourceDevice(BaseModel):
+    device_id: str
+    name: str
+    stream_id: str | None = None
+    priority: bool = False
+    state: Literal["ok", "failing", "standby", "stale", "unknown", "offline"]
+    age_seconds: float | None = None
+    playing: bool = False
+    on_fallback: bool = False
+
+
+class SourceRecord(BaseModel):
+    url: str
+    ids: list[str]
+    verdict: Literal["down", "partial", "unknown", "standby", "ok"]
+    device_count: int
+    playing_count: int
+    counts: dict[str, int]
+    devices: list[SourceDevice]
+
+
 class HubCommand(BaseModel):
     command_id: str
     command: Literal["player_restart", "reboot", "hub_url_change"]
@@ -253,6 +274,13 @@ class HubCommand(BaseModel):
 class HubCommandRequest(BaseModel):
     command: Literal["player_restart", "reboot", "hub_url_change"]
     hub_url: str | None = None
+    reason: str | None = Field(default=None, max_length=200)
+
+    @field_validator("reason")
+    @classmethod
+    def clean_reason(cls, value: str | None) -> str | None:
+        cleaned = (value or "").strip()
+        return cleaned or None
 
     @model_validator(mode="after")
     def validate_command_payload(self) -> "HubCommandRequest":
@@ -353,6 +381,9 @@ class DeviceNameUpdate(BaseModel):
 class HubCommandRecord(HubCommand):
     device_id: str
     status: str
+    reason: str | None = None
+    expires_at: datetime | None = None
+    age_seconds: float | None = None
     delivered_at: datetime | None = None
     completed_at: datetime | None = None
     result_message: str | None = None

@@ -7,6 +7,7 @@ const state = {
   selected: null,
   config: null,
   streamHealth: [],
+  commands: [],
   library: [],
   timer: null,
 };
@@ -117,6 +118,56 @@ function deviceIssue(device) {
   return device.approved ? null : "pending";
 }
 
+const COMMAND_LABELS = { player_restart: "Player restart", reboot: "Reboot", hub_url_change: "Hub adresi değişimi" };
+const COMMAND_STATUS = {
+  queued: ["Kuyrukta", "info"], delivered: ["Cihaza iletildi", "info"], completed: ["Tamamlandı", "ok"],
+  failed: ["Başarısız", "bad"], expired: ["Süresi doldu", "warn"],
+};
+const COMMAND_REASONS = ["Siyah ekran", "Görüntü dondu", "Ses yok", "Yanlış yayın", "Ayar değişikliği sonrası", "Bakım"];
+
+function commandReason(choice, note) {
+  const text = [choice, (note || "").trim()].filter(Boolean).join(": ");
+  return text ? text.slice(0, 200) : null;
+}
+
+function commandLine(record) {
+  const [statusText, kind] = COMMAND_STATUS[record.status] || [record.status, ""];
+  return {
+    title: `${COMMAND_LABELS[record.command] || record.command} · ${formatAge(record.age_seconds)} önce`,
+    statusText, kind,
+    note: [record.reason, commandOutcome(record)].filter(Boolean).join(" · "),
+  };
+}
+
+function commandOutcome(record) {
+  if (record.status === "failed") return record.result_message || null;
+  if (record.status !== "expired") return null;
+  return (record.result_message || "").includes("never reported")
+    ? "Cihaz komutu aldı ama sonucu bildirmedi"
+    : "Cihaz komutu zamanında almadı";
+}
+
+// With a single device there is no telling the source from the device.
+function sourceVerdict(source) {
+  const reporting = source.counts.ok + source.counts.failing + source.counts.standby;
+  if (source.verdict === "down" && reporting === 1) return ["Ulaşılamıyor", "bad"];
+  return SOURCE_VERDICT[source.verdict] || [source.verdict, ""];
+}
+
+const SOURCE_VERDICT = {
+  down: ["Hiçbir cihaz ulaşamıyor", "bad"], partial: ["Bazı cihazlar ulaşamıyor", "warn"],
+  unknown: ["Bilgi yok", ""], standby: ["Beklemede", "info"], ok: ["Sağlıklı", "ok"],
+};
+
+// Another device's list goes out with this device's own audio settings.
+function copyPayload(targetConfig, streams) {
+  return {
+    default_seconds: targetConfig.default_seconds || 20,
+    streams: streams.map(item => ({ ...item })),
+    audio: targetConfig.audio || { enabled: false, volume: 50, output: "auto" },
+  };
+}
+
 function deviceName(device) {
   return device.display_name || device.hostname;
 }
@@ -173,7 +224,7 @@ function renderDashboard() {
     <div class="shell">
       <header class="topbar"><div class="topbar-inner">
         <div class="brand"><span class="brand-mark"></span><span>Stream Hub</span></div>
-        <div class="top-actions"><button class="btn ghost" id="streamLibrary">Yayın kütüphanesi</button><button class="btn ghost" id="hubMigration">Hub adresi</button><button class="btn ghost" id="refresh">Yenile</button><button class="btn ghost" id="account">Hesap</button><button class="btn ghost" id="logout">Çıkış</button></div>
+        <div class="top-actions"><button class="btn ghost" id="sources">Kaynaklar</button><button class="btn ghost" id="streamLibrary">Yayın kütüphanesi</button><button class="btn ghost" id="hubMigration">Hub adresi</button><button class="btn ghost" id="refresh">Yenile</button><button class="btn ghost" id="account">Hesap</button><button class="btn ghost" id="logout">Çıkış</button></div>
       </div></header>
       <main class="content">
         <div class="eyebrow">Merkezi yayın kontrolü</div>
@@ -185,6 +236,7 @@ function renderDashboard() {
       </main>
     </div>`;
   document.querySelector("#refresh").onclick = () => loadDevices(true);
+  document.querySelector("#sources").onclick = openSources;
   document.querySelector("#streamLibrary").onclick = openStreamLibrary;
   document.querySelector("#hubMigration").onclick = openHubMigration;
   document.querySelector("#account").onclick = openAccount;
@@ -362,6 +414,114 @@ async function openLibraryPicker(playlist) {
   card.append(choices, addSelected); backdrop.append(card); document.body.append(backdrop);
 }
 
+async function openSources() {
+  let sources;
+  try { sources = await api("/api/v1/sources"); }
+  catch (error) { toast(`Kaynak durumu alınamadı: ${error.message}`); return; }
+  const backdrop = el("div", "library-backdrop");
+  const card = el("section", "library-card");
+  const head = el("div", "drawer-head");
+  const title = el("div"); title.append(el("div", "eyebrow", "Kaynak bakışı"), el("h2", "", "Kaynaklar"));
+  const close = el("button", "btn ghost", "Kapat"); close.onclick = () => backdrop.remove(); head.append(title, close); card.append(head);
+  card.append(el("div", "notice", "Her kaynağı, onu kullanan cihazların kendi yoklamasına göre gösterir. Hiçbir cihaz ulaşamıyorsa sorun kaynaktadır; yalnız bazıları ulaşamıyorsa o cihazlara ya da ağlarına bakın."));
+  const list = el("div", "library-list");
+  sources.forEach(source => {
+    const [text, kind] = sourceVerdict(source);
+    const row = el("div", "source-row");
+    const info = el("span", "library-info"); info.append(el("strong", "", source.ids.join(", ")), el("span", "", source.url));
+    const usage = el("span", "source-usage", `${source.device_count} cihaz · ${source.playing_count} oynatıyor`);
+    row.append(info, usage, badge(text, kind));
+    const failing = source.devices.filter(item => item.state === "failing");
+    if (failing.length) row.append(el("small", "", `Ulaşamayan: ${failing.map(item => item.name).join(", ")}`));
+    const fallback = source.devices.filter(item => item.on_fallback);
+    if (fallback.length) row.append(el("small", "", `Yedekten oynatan: ${fallback.map(item => item.name).join(", ")}`));
+    if (source.counts.standby && source.verdict !== "standby") row.append(el("small", "", `${source.counts.standby} cihazda öncelikli kaynak, yayında değil`));
+    const quiet = source.counts.offline + source.counts.stale + source.counts.unknown;
+    if (quiet) row.append(el("small", "", `${quiet} cihazdan güncel bilgi yok`));
+    list.append(row);
+  });
+  if (!sources.length) list.append(el("div", "empty compact", "Onaylı cihazlarda etkin kaynak yok."));
+  card.append(list); backdrop.append(card); document.body.append(backdrop);
+}
+
+function devicePicker({ eyebrow, heading, notice, exclude, multiple, actionLabel, onChoose }) {
+  const backdrop = el("div", "library-backdrop picker");
+  const card = el("section", "library-card picker-card");
+  const head = el("div", "drawer-head");
+  const title = el("div"); title.append(el("div", "eyebrow", eyebrow), el("h2", "", heading));
+  const close = el("button", "btn ghost", "Kapat"); close.onclick = () => backdrop.remove(); head.append(title, close); card.append(head);
+  card.append(el("div", "notice", notice));
+  const choices = el("div", "library-choices");
+  const candidates = state.devices.filter(item => item.approved && item.device_id !== exclude);
+  candidates.forEach(item => {
+    const label = el("label", "library-choice");
+    const input = document.createElement("input"); input.type = multiple ? "checkbox" : "radio"; input.name = "device-pick"; input.dataset.id = item.device_id;
+    const info = el("span", "library-info"); info.append(el("strong", "", deviceName(item)), el("span", "", `${item.hostname}${item.online ? "" : " · çevrimdışı"}`));
+    label.append(input, info); choices.append(label);
+  });
+  if (!candidates.length) choices.append(el("div", "empty compact", "Başka onaylı cihaz yok."));
+  const action = el("button", "btn primary", actionLabel);
+  const results = el("div", "migration-results");
+  action.onclick = async () => {
+    const picked = [...choices.querySelectorAll("input:checked")].map(input => candidates.find(item => item.device_id === input.dataset.id));
+    if (!picked.length) { toast("Önce cihaz seçin"); return; }
+    action.disabled = true;
+    try { await onChoose(picked, { backdrop, results }); }
+    finally { action.disabled = false; }
+  };
+  card.append(choices, action, results); backdrop.append(card); document.body.append(backdrop);
+}
+
+function readPlaylistForm(playlist) {
+  return [...playlist.querySelectorAll(".stream-row")].map(row => ({
+    id: row.querySelector(".stream-id").value.trim(),
+    enabled: row.querySelector(".stream-enabled").checked,
+    priority: row.querySelector(".stream-priority").checked,
+    fallback_enabled: row.querySelector(".stream-fallback-enabled").checked,
+    fallback_url: row.querySelector(".stream-fallback-url").value.trim() || null,
+    seconds: Number(row.querySelector(".stream-seconds").value),
+    url: row.querySelector(".stream-url").value.trim(),
+  })).filter(item => item.id || item.url);
+}
+
+function openCopyFrom(device, playlist) {
+  devicePicker({
+    eyebrow: "Liste kopyalama", heading: "Başka cihazın listesini al", exclude: device.device_id, multiple: false, actionLabel: "Listeyi forma al",
+    notice: "Seçilen cihazın listesi bu cihazın formuna yazılır; ses ayarları değişmez. Kaydet ve gönder'e basana kadar cihaza hiçbir şey gitmez.",
+    onChoose: async ([source], { backdrop }) => {
+      try {
+        const config = await api(`/api/v1/devices/${encodeURIComponent(source.device_id)}/config`);
+        playlist.replaceChildren(...(config.streams || []).map(item => streamRow(item)));
+        if (!playlist.children.length) playlist.append(streamRow());
+        backdrop.remove(); toast(`${deviceName(source)} listesi forma alındı. Kaydet ve gönder ile uygulanır.`);
+      } catch (error) { toast(`Liste alınamadı: ${error.message}`); }
+    },
+  });
+}
+
+function openCopyTo(device, playlist) {
+  devicePicker({
+    eyebrow: "Liste kopyalama", heading: "Bu listeyi başka cihazlara gönder", exclude: device.device_id, multiple: true, actionLabel: "Seçili cihazlara gönder",
+    notice: "Formdaki liste seçilen cihazlara gönderilir; her cihaz kendi ses ayarını korur. Çevrimdışı cihaz listeyi açıldığında alır. Bu işlemin geri alması yoktur.",
+    onChoose: async (targets, { results }) => {
+      const streams = readPlaylistForm(playlist);
+      if (!streams.length) { toast("Gönderilecek yayın yok"); return; }
+      if (!confirm(`${targets.length} cihazın oynatma listesi değiştirilecek:\n${targets.map(deviceName).join("\n")}`)) return;
+      results.replaceChildren();
+      for (const target of targets) {
+        const line = el("div", "migration-result"); line.append(el("strong", "", deviceName(target)));
+        try {
+          const path = `/api/v1/devices/${encodeURIComponent(target.device_id)}/config`;
+          const saved = await api(path, { method: "PUT", body: JSON.stringify(copyPayload(await api(path), streams)) });
+          line.append(badge(`Revision ${saved.revision}`, "ok"));
+        } catch (error) { line.append(badge("Gönderilemedi", "bad"), el("small", "", error.message)); }
+        results.append(line);
+      }
+      await loadDevices();
+    },
+  });
+}
+
 async function openHubMigration() {
   const backdrop = el("div", "drawer-backdrop");
   const card = el("section", "account-card hub-migration-card");
@@ -527,6 +687,7 @@ async function openDevice(deviceId) {
     api(`/api/v1/devices/${encodeURIComponent(deviceId)}/stream-health`),
   ]);
   state.selected = device; state.config = config; state.streamHealth = streamHealth;
+  state.commands = device.approved ? await api(`/api/v1/devices/${encodeURIComponent(deviceId)}/commands`).catch(() => []) : [];
   renderDrawer();
 }
 
@@ -667,7 +828,9 @@ function renderDrawer() {
   if (standbyCount) healthSummary.append(badge(`${standbyCount} beklemede`, "info"));
   sectionTitle.append(healthSummary);
   const actions = el("div", "actions"); const add = el("button", "btn", "+ Yayın"); const addLibrary = el("button", "btn", "+ Kütüphaneden"); const send = el("button", "btn primary", "Kaydet ve gönder");
-  actions.append(add, addLibrary, send); sectionTitle.append(actions); playlistSection.append(sectionTitle);
+  const copyFrom = el("button", "btn", "Başka cihazdan al"); const copyTo = el("button", "btn", "Diğer cihazlara gönder");
+  copyFrom.disabled = copyTo.disabled = !device.approved;
+  actions.append(add, addLibrary, copyFrom, copyTo, send); sectionTitle.append(actions); playlistSection.append(sectionTitle);
   const healthById = new Map(streamHealth.map(item => [item.id, item]));
   const playlist = el("div", "playlist"); (config.streams || []).forEach(item => playlist.append(streamRow(item, healthById.get(item.id)))); if (!config.streams?.length) playlist.append(streamRow());
   playlistSection.append(el("small", "", "Her cihazda yalnız bir öncelikli yayın seçilebilir. Aktif ve sağlıklıyken süre sınırı olmadan oynar; kapanınca normal listeye dönülür."));
@@ -679,17 +842,11 @@ function renderDrawer() {
     playlist.append(streamRow());
   };
   addLibrary.onclick = () => openLibraryPicker(playlist);
+  copyFrom.onclick = () => openCopyFrom(device, playlist);
+  copyTo.onclick = () => openCopyTo(device, playlist);
   send.disabled = !device.approved;
   send.onclick = async () => {
-    const streams = [...playlist.querySelectorAll(".stream-row")].map(row => ({
-      id: row.querySelector(".stream-id").value.trim(),
-      enabled: row.querySelector(".stream-enabled").checked,
-      priority: row.querySelector(".stream-priority").checked,
-      fallback_enabled: row.querySelector(".stream-fallback-enabled").checked,
-      fallback_url: row.querySelector(".stream-fallback-url").value.trim() || null,
-      seconds: Number(row.querySelector(".stream-seconds").value),
-      url: row.querySelector(".stream-url").value.trim(),
-    })).filter(item => item.id || item.url);
+    const streams = readPlaylistForm(playlist);
     send.disabled = true;
     try {
       const result = await api(`/api/v1/devices/${encodeURIComponent(device.device_id)}/config`, { method: "PUT", body: JSON.stringify({ default_seconds: config.default_seconds || 20, streams, audio: { enabled: audioEnabled.checked, volume: Number(audioVolume.value), output: audioOutput.value } }) });
@@ -702,16 +859,39 @@ function renderDrawer() {
   const commandActions = el("div", "command-actions");
   const restart = el("button", "btn", "Player restart"); const reboot = el("button", "btn danger", "Cihazı reboot et");
   restart.disabled = reboot.disabled = !device.approved;
-  restart.onclick = () => queueCommand(device.device_id, "player_restart", "Player restart kuyruğa alındı");
-  reboot.onclick = async () => { if (confirm(`${deviceName(device)} yeniden başlatılsın mı?`)) await queueCommand(device.device_id, "reboot", "Reboot kuyruğa alındı"); };
-  commandActions.append(restart, reboot); commands.append(commandActions); drawer.append(commands);
+  const reasonChoice = document.createElement("select"); reasonChoice.className = "command-reason";
+  [["", "Neden (isteğe bağlı)"], ...COMMAND_REASONS.map(item => [item, item])].forEach(([value, label]) => { const option = document.createElement("option"); option.value = value; option.textContent = label; reasonChoice.append(option); });
+  const reasonNote = document.createElement("input"); reasonNote.className = "command-note"; reasonNote.maxLength = 160; reasonNote.placeholder = "Not";
+  const history = el("div", "command-history");
+  const showHistory = records => {
+    history.replaceChildren();
+    records.slice(0, 8).forEach(record => {
+      const view = commandLine(record); const line = el("div", "migration-result");
+      line.append(el("strong", "", view.title), badge(view.statusText, view.kind));
+      if (view.note) line.append(el("small", "", view.note));
+      history.append(line);
+    });
+  };
+  const run = async (command, message) => {
+    const sent = await queueCommand(device.device_id, command, message, commandReason(reasonChoice.value, reasonNote.value));
+    if (!sent) return;
+    reasonChoice.value = ""; reasonNote.value = "";
+    showHistory(await api(`/api/v1/devices/${encodeURIComponent(device.device_id)}/commands`).catch(() => state.commands));
+  };
+  restart.onclick = () => run("player_restart", "Player restart kuyruğa alındı");
+  reboot.onclick = async () => { if (confirm(`${deviceName(device)} yeniden başlatılsın mı?`)) await run("reboot", "Reboot kuyruğa alındı"); };
+  commandActions.append(reasonChoice, reasonNote, restart, reboot); commands.append(commandActions);
+  commands.append(el("small", "", "Cihaz komutu zamanında almazsa komut iptal edilir; cihaz sonradan açıldığında kendiliğinden çalışmaz."));
+  showHistory(state.commands); commands.append(history); drawer.append(commands);
   backdrop.onclick = event => { if (event.target === backdrop) backdrop.remove(); };
   backdrop.append(drawer); document.body.append(backdrop);
 }
 
-async function queueCommand(deviceId, command, message) {
-  await api(`/api/v1/devices/${encodeURIComponent(deviceId)}/commands`, { method: "POST", body: JSON.stringify({ command }) });
-  toast(message);
+async function queueCommand(deviceId, command, message, reason = null) {
+  try {
+    await api(`/api/v1/devices/${encodeURIComponent(deviceId)}/commands`, { method: "POST", body: JSON.stringify({ command, reason }) });
+    toast(message); return true;
+  } catch (error) { toast(`Komut gönderilemedi: ${error.message}`); return false; }
 }
 
 loadDevices();

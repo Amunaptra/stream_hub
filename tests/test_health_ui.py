@@ -21,7 +21,7 @@ assert.ok(start > 0 && end > start);
 const context = {};
 vm.createContext(context);
 vm.runInContext(source.slice(start, end), context);
-const { formatAge, issueText, attentionIssues, deviceIssue, clockText, playerStatusLabel } = context;
+const { formatAge, issueText, attentionIssues, deviceIssue, clockText, playerStatusLabel, commandReason, commandLine, copyPayload, sourceVerdict } = context;
 
 assert.equal(formatAge(null), '—');
 assert.equal(formatAge(3.4), '3 sn');
@@ -50,6 +50,36 @@ assert.equal(deviceIssue(device(true, [{code: 'clock', level: 'info'}, {code: 'o
 assert.equal(deviceIssue(device(false, [{code: 'pending_approval', level: 'info'}, {code: 'offline', level: 'bad'}])), 'offline');
 assert.equal(attentionIssues({}).length, 0);
 assert.equal(deviceIssue({approved: true}), null);
+
+assert.equal(commandReason('', '  '), null);
+assert.equal(commandReason('Siyah ekran', ''), 'Siyah ekran');
+assert.equal(commandReason('', ' kasa üstü '), 'kasa üstü');
+assert.equal(commandReason('Ses yok', 'USB kart'), 'Ses yok: USB kart');
+assert.equal(commandReason('', 'x'.repeat(300)).length, 200);
+
+const expired = commandLine({command: 'reboot', status: 'expired', age_seconds: 900, reason: 'Bakım', result_message: 'expired: no result'});
+assert.equal(expired.title, 'Reboot · 15 dk önce');
+assert.deepEqual([expired.statusText, expired.kind, expired.note], ['Süresi doldu', 'warn', 'Bakım · Cihaz komutu zamanında almadı']);
+assert.equal(commandLine({command: 'reboot', status: 'expired', age_seconds: 1, result_message: 'expired: the device never reported a result'}).note, 'Cihaz komutu aldı ama sonucu bildirmedi');
+assert.equal(commandLine({command: 'reboot', status: 'failed', age_seconds: 1, result_message: 'sudo failed'}).note, 'sudo failed');
+
+const counts = (ok, failing, standby) => ({ok, failing, standby, stale: 0, unknown: 0, offline: 0});
+assert.equal(sourceVerdict({verdict: 'down', counts: counts(0, 1, 0)})[0], 'Ulaşılamıyor');
+assert.equal(sourceVerdict({verdict: 'down', counts: counts(0, 3, 0)})[0], 'Hiçbir cihaz ulaşamıyor');
+assert.equal(sourceVerdict({verdict: 'partial', counts: counts(2, 1, 0)})[1], 'warn');
+assert.equal(sourceVerdict({verdict: 'later', counts: counts(0, 0, 0)})[0], 'later');
+const done = commandLine({command: 'player_restart', status: 'completed', age_seconds: 20, reason: null, result_message: 'ok'});
+assert.deepEqual([done.statusText, done.note], ['Tamamlandı', '']);
+assert.equal(commandLine({command: 'new_thing', status: 'odd', age_seconds: 1}).statusText, 'odd');
+
+// A copied list never carries the source device's audio settings.
+const streams = [{id: 'a', url: 'rtmp://x/a', seconds: 30}];
+const body = copyPayload({default_seconds: 45, audio: {enabled: true, volume: 80, output: 'usb'}}, streams);
+assert.deepEqual(body.audio, {enabled: true, volume: 80, output: 'usb'});
+assert.equal(body.default_seconds, 45);
+assert.equal(JSON.stringify(body.streams), JSON.stringify(streams));
+assert.notEqual(body.streams[0], streams[0]);
+assert.equal(JSON.stringify(copyPayload({}, streams).audio), JSON.stringify({enabled: false, volume: 50, output: 'auto'}));
 console.log('health UI wording passed');
 '''
     root = Path(__file__).resolve().parents[1]

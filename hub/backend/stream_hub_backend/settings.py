@@ -16,6 +16,10 @@ class HubSettings:
     heartbeat_interval_seconds: float = 10.0
     ui_dir: Path | None = None
     secure_cookie: bool = False
+    # A restart or reboot that a device has not picked up by then is dropped
+    # instead of running whenever the device happens to come back.
+    command_ttl_seconds: int = 600
+    hub_url_command_ttl_seconds: int = 86_400
 
     @classmethod
     def from_env(cls) -> "HubSettings":
@@ -40,4 +44,10 @@ class HubSettings:
             ),
             ui_dir=Path(os.environ.get("STREAM_HUB_UI_DIR", str(default_ui))),
             secure_cookie=os.environ.get("STREAM_HUB_SECURE_COOKIE", "0") == "1",
+            command_ttl_seconds=max(
+                30, int(os.environ.get("STREAM_HUB_COMMAND_TTL", "600"))
+            ),
+            hub_url_command_ttl_seconds=max(
+                30, int(os.environ.get("STREAM_HUB_HUB_URL_COMMAND_TTL", "86400"))
+            ),
         )
