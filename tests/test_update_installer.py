@@ -1,8 +1,12 @@
 """What the device installer puts in place for remote updates."""
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "device" / "installer"
@@ -98,3 +102,33 @@ def test_installer_scripts_keep_unix_line_endings() -> None:
     for path in (INSTALLER / "update" / "install_updater.sh", INSTALLER / "update" / "stream_hub_update.py",
                  INSTALLER / "install.sh"):
         assert b"\r\n" not in path.read_bytes(), path.name
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the installer's own shell code")
+def test_full_install_forgets_an_interrupted_update_and_nothing_else(tmp_path) -> None:
+    """Otherwise the next boot would put the old release back over the new one."""
+    text = (INSTALLER / "install.sh").read_text(encoding="utf-8")
+    start = text.index("forget_interrupted_update() {")
+    function = text[start:text.index("\n}\n", start) + 3]
+    packages = "venv/lib/python3.10/site-packages"
+    keep = ["device/VERSION", "pyproject.toml", f"{packages}/stream_agent/__init__.py", "update/previous/0-device/x"]
+    drop = [
+        "update/state.json", "update/previous.new/0-device/x", "device.update-old/x", "pyproject.toml.update-old",
+        f"{packages}/stream_agent.update-old/x", f"{packages}/stream_agent.update-new/x",
+    ]
+    for name in keep + drop:
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("x")
+
+    subprocess.run(["bash", "-euc", f"INSTALL_ROOT={tmp_path}\n{function}\nforget_interrupted_update"], check=True)
+
+    assert all((tmp_path / name).exists() for name in keep)
+    assert not any((tmp_path / name).exists() for name in drop)
+    assert not list(tmp_path.rglob("*.update-*"))
+
+
+def test_full_install_forgets_the_record_only_once_the_new_release_is_in_place() -> None:
+    text = (INSTALLER / "install.sh").read_text(encoding="utf-8")
+
+    assert text.index("\nforget_interrupted_update\n") > text.index("--force-reinstall")
+    assert "A remote update is running" in text

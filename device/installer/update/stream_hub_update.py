@@ -209,11 +209,58 @@ def read_untrusted(path: Path, limit: int) -> bytes:
 def installed_version(tree: Path) -> str:
     """Version of the release in a device tree, read without importing it."""
     try:
-        text = (tree / AGENT_PACKAGE / "__init__.py").read_text(encoding="utf-8")
-    except OSError:
+        return version_in(tree / AGENT_PACKAGE)
+    except (OSError, ValueError):
         return "unknown"
+
+
+def version_in(package: Path) -> str:
+    text = (package / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'^__version__\s*=\s*["\']([^"\']+)["\']', text, re.MULTILINE)
     return match.group(1) if match else "unknown"
+
+
+def places_on_disk(paths: Paths) -> list[Path]:
+    """The three things an update replaces, found by looking rather than by being told."""
+    agents = {
+        path.with_name("stream_agent")
+        for path in (paths.install_root / "venv").glob("lib/python*/site-packages/stream_agent*")
+        if path.name in ("stream_agent", "stream_agent.update-old")
+    }
+    return [paths.install_root / "device", paths.install_root / "pyproject.toml", *sorted(agents)]
+
+
+def release_problem(paths: Paths) -> str | None:
+    """What keeps the files on disk from being one whole release; None when they are.
+
+    No run is over, whatever its record says, before this has been asked.
+    """
+    device, pyproject, *agents = places_on_disk(paths)
+    version = installed_version(paths.install_root)
+    if version == "unknown" or not (device / "player" / "stream_player.py").is_file():
+        return "the device program is missing or incomplete"
+    if not pyproject.is_file():
+        return "pyproject.toml is missing"
+    if not agents:
+        return "the agent package is missing"
+    for agent in agents:
+        try:
+            found = version_in(agent)
+        except (OSError, ValueError):
+            return "the agent package is missing or incomplete"
+        if found != version:
+            return f"the agent package is {found} but the device program is {version}"
+    return None
+
+
+def undo_problem(paths: Paths, from_version: Any) -> str | None:
+    """What keeps an undo from being complete. One whole release is not enough,
+    it has to be the one the device came from, as far as that is known."""
+    problem = release_problem(paths)
+    installed = installed_version(paths.install_root)
+    if problem is None and VERSION_PATTERN.match(str(from_version)) and installed != from_version:
+        problem = f"{installed} is on disk instead of {from_version}"
+    return problem
 
 
 def read_request(paths: Paths) -> Request:
@@ -450,36 +497,37 @@ class System:
 def read_record(paths: Paths) -> dict[str, Any] | None:
     """The record of an unfinished run. None only when there is no such file.
 
-    A record that is there but cannot be made out still means a run was cut
-    short. What it was doing is then read from what it left on disk, because
-    treating it as "nothing to do" could leave half a release in place.
+    The record says what was going on, the disk says how far it got, and where
+    they disagree the disk is right. A record that is damaged or incomplete
+    still means a run was cut short; taking it at its word, or for nothing,
+    could leave half a release in place.
     """
     try:
-        text = paths.state_file.read_bytes()
+        raw = paths.state_file.read_bytes()
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise UpdateError(f"record of the last run cannot be read: {type(exc).__name__}") from exc
     try:
-        state = json.loads(text.decode("utf-8"))
-        if isinstance(state, dict) and state.get("phase") in KNOWN_PHASES:
-            return state
+        state = json.loads(raw.decode("utf-8"))
     except ValueError:
-        pass
-    agents = {
-        path.with_name("stream_agent")
-        for path in (paths.install_root / "venv").glob("lib/python*/site-packages/stream_agent*")
-        if path.name in ("stream_agent", "stream_agent.update-old")
-    }
-    targets = [paths.install_root / "device", paths.install_root / "pyproject.toml", *sorted(agents)]
-    # Setting the old release aside only starts after the new one was accepted.
-    accepted = collecting_name(paths).exists()
-    return {
-        "phase": "committed" if accepted else "rolling-back",
-        "targets": [str(target) for target in targets],
-        "from_version": "the previous release", "to_version": "a new release",
-        "success": "updated", "rebuilt": True,
-    }
+        state = None
+    if not isinstance(state, dict):
+        state = {}
+    named = state.get("targets")
+    named = [Path(item) for item in named if isinstance(item, str)] if isinstance(named, list) else []
+    targets = list(dict.fromkeys([*named, *places_on_disk(paths)]))
+    phase = state.get("phase")
+    if phase not in KNOWN_PHASES:
+        # Setting the old release aside only starts once the new one was
+        # accepted, and apply() clears the place before it changes anything.
+        phase = "committed" if collecting_name(paths).exists() else "rolling-back"
+    if phase == "committed" and release_problem(paths):
+        phase = "rolling-back"
+    if phase == RESTART_PENDING and any(old_name(target).exists() for target in targets):
+        phase = "rolling-back"
+    state = {"from_version": "the previous release", "to_version": "a new release", **state}
+    return {**state, "phase": phase, "targets": [str(target) for target in targets]}
 
 
 def save_state(paths: Paths, phase: str, **details: Any) -> None:
@@ -604,7 +652,7 @@ def wait_until_healthy(system: System, expect: str, timeout: float) -> tuple[boo
                 or (expect != ALIVE and (
                     sample.status != previous.status
                     or (moving and (sample.progress or 0) < (previous.progress or 0))
-                    or (not renewed and now - renewed_at > STATE_FRESH_SECONDS)
+                    or now - renewed_at > STATE_FRESH_SECONDS
                 ))
             )
             if broken:
@@ -672,6 +720,7 @@ def finish_commit(paths: Paths, state: dict[str, Any]) -> str:
         keep_previous(paths, [Path(item) for item in state.get("targets", [])])
     except OSError as exc:
         # Only the spare copy is affected; what runs is the verified release.
+        # What is left of it is cleared before the next update begins.
         problem = f"; previous release was not kept: {type(exc).__name__}"
     return problem
 
@@ -679,20 +728,32 @@ def finish_commit(paths: Paths, state: dict[str, Any]) -> str:
 def undo(paths: Paths, state: dict[str, Any], ending: str) -> tuple[bool, str]:
     """Put the previous release back on disk and say so. Services are not touched.
 
-    Returns whether any file had to be put back, and what was done.
+    Returns whether any file had to be put back, and what was done. Raises
+    when what is on disk afterwards is not one whole release: the record must
+    then stay, and nobody may be told that the old release is back.
     """
-    targets = [Path(item) for item in state.get("targets", [])]
+    targets = [Path(item) for item in state["targets"]]
+    for index, target in enumerate(targets):
+        collected = collecting_name(paths) / f"{index}-{target.name}"
+        if collected.exists() and not old_name(target).exists():
+            os.rename(collected, old_name(target))
     restored = restore(targets)
     for target in targets:
         remove(target.with_name(target.name + ".update-new"))
-    failure = f"update to {state.get('to_version')} was interrupted"
-    if not restored and state.get("phase") == "installing":
+    failure = f"update to {state['to_version']} was interrupted"
+    if not restored and state["phase"] == "installing":
         ending = "was not touched"
+    problem = undo_problem(paths, state["from_version"])
     if state.get("command_id"):
         save_result(
-            paths, str(state["command_id"]), False, f"{failure}; {state.get('from_version')} {ending}",
-            from_version=state.get("from_version"), to_version=state.get("to_version"),
+            paths, str(state["command_id"]), False,
+            f"{failure} and could not be undone: {problem}" if problem
+            else f"{failure}; {state['from_version']} {ending}",
+            from_version=state["from_version"], to_version=state["to_version"],
         )
+    if problem:
+        raise UpdateError(f"the interrupted update could not be undone: {problem}")
+    remove(collecting_name(paths))
     remove(paths.staging)
     return bool(restored), f"interrupted update undone ({', '.join(restored) or 'nothing was replaced yet'})"
 
@@ -720,7 +781,10 @@ def recover(paths: Paths) -> str:
         outcome = f"commit completed{problem}"
     elif phase in UNDO_PHASES:
         _, outcome = undo(paths, state, "was put back before the services started")
-    elif phase == RESTART_PENDING:
+    else:  # restart-pending
+        problem = undo_problem(paths, state["from_version"])
+        if problem:
+            raise UpdateError(f"the previous release is not back: {problem}")
         outcome = "previous release was already back; this boot starts it"
         if state.get("command_id"):
             save_result(
@@ -729,8 +793,6 @@ def recover(paths: Paths) -> str:
                 "the device was restarted",
                 from_version=state.get("from_version"), to_version=state.get("to_version"),
             )
-    else:
-        outcome = f"no action for phase {phase}"
     remove(paths.staging)
     remove(paths.state_file)
     return outcome
@@ -744,10 +806,10 @@ def recover_running(paths: Paths, system: System) -> tuple[bool, str]:
     seen running the release that is on disk, so a rollback that did not come
     up is tried again by the next run instead of being forgotten.
     """
-    state = read_record(paths) or {}
-    phase = state.get("phase")
-    if phase not in UNDO_PHASES and phase != RESTART_PENDING:
+    state = read_record(paths)
+    if state is None or state["phase"] == "committed":
         return True, recover(paths)
+    phase = state["phase"]
     outcome = "an earlier rollback was not confirmed"
     restart_done = bool(state.get("restart_done"))
     if phase in UNDO_PHASES:
@@ -757,9 +819,13 @@ def recover_running(paths: Paths, system: System) -> tuple[bool, str]:
             remove(paths.state_file)
             return True, outcome
         restart_done = False
-        save_state(paths, RESTART_PENDING, restart_done=False,
-                   failure=f"update to {state.get('to_version')} was interrupted", note=None)
-    state = read_json(paths.state_file) or state
+        save_state(paths, RESTART_PENDING, restart_done=False, targets=state["targets"],
+                   failure=f"update to {state['to_version']} was interrupted", note=None)
+        state = read_record(paths) or state
+    else:
+        problem = undo_problem(paths, state["from_version"])
+        if problem:
+            raise UpdateError(f"the previous release is not back: {problem}")
 
     def answer(ending: str) -> None:
         if state.get("command_id"):
@@ -905,6 +971,14 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
             remove(old_name(target))
             if old_name(target).exists():
                 raise UpdateError(f"{old_name(target).name} cannot be removed")
+        # The same goes for a half-filled place for the previous release: a
+        # later recovery would take it for a sign that this run was accepted.
+        remove(collecting_name(paths))
+        if collecting_name(paths).exists():
+            raise UpdateError(f"{collecting_name(paths).name} cannot be removed")
+        problem = release_problem(paths)
+        if problem:
+            raise UpdateError(f"installed release is not whole, an update could not be undone: {problem}")
         if shutil.disk_usage(paths.install_root).free < MIN_FREE_BYTES:
             raise UpdateError("not enough free disk space for an update that can be undone")
         expect = expectation(system)
@@ -926,6 +1000,9 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         system.flush()
         for target, replacement in replacements:
             swap_in(target, replacement)
+        problem = release_problem(paths)
+        if problem or installed_version(paths.install_root) != request.version:
+            raise UpdateError(f"new release is not whole on disk: {problem or 'wrong version'}")
         save_state(paths, "verifying")
         restarted = True
         system.restart_services()
@@ -950,12 +1027,19 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         # that is being put back. Restarting them would only darken the screen.
         restore(targets)
         remove(agent_new)
+        problem = undo_problem(paths, from_version)
+        if problem:
+            return answer(False, f"update to {request.version} failed: {detail}; it could not be undone: {problem}")
         return finish(False, f"update to {request.version} failed before any restart: {detail}; still on {from_version}")
 
     failure = f"update to {request.version} failed: {detail}"
     save_state(paths, "rolling-back")
     restore(targets)
     remove(agent_new)
+    problem = undo_problem(paths, from_version)
+    if problem:
+        # The record stays on "rolling-back": the next run tries to undo again.
+        return answer(False, f"{failure}; it could not be undone: {problem}")
     # From here the record is only removed once the old release has been
     # seen running. Until then the run that follows this one takes over.
     save_state(paths, RESTART_PENDING, restart_done=False, failure=failure, note=None)
@@ -1012,7 +1096,10 @@ def main(arguments: list[str]) -> int:
     with lock:
         if action == "recover":
             if "--restart" in arguments[2:]:
-                done, outcome = recover_running(paths, System(paths))
+                try:
+                    done, outcome = recover_running(paths, System(paths))
+                except (UpdateError, OSError) as exc:
+                    done, outcome = False, f"recovery failed, the record is kept: {exc or type(exc).__name__}"
                 print(outcome)
                 return 0 if done else 1
             # At boot. The services start afterwards whatever comes of this: a

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import shutil
 import sys
 import tarfile
 from datetime import datetime, timedelta, timezone
@@ -64,7 +65,7 @@ class Device:
             runtime=tmp_path / "run",
             updater=tmp_path / "sbin" / "stream-hub-update",
         )
-        self.agent_dir = self.paths.install_root / "venv" / "lib" / "site-packages" / "stream_agent"
+        self.agent_dir = self.paths.install_root / "venv" / "lib" / "python3.10" / "site-packages" / "stream_agent"
         for name, body in release(version).items():
             target = self.paths.install_root / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -1495,10 +1496,6 @@ def test_confirmed_restart_needs_live_services_for_the_whole_stretch() -> None:
 def test_unreadable_record_still_undoes_what_was_left_half_done(tmp_path, damage, swapped) -> None:
     device = Device(tmp_path)
     root = device.paths.install_root
-    real = root / "venv" / "lib" / "python3.10" / "site-packages"
-    real.mkdir(parents=True)
-    os.rename(device.agent_dir, real / "stream_agent")
-    device.agent_dir = real / "stream_agent"
     before = snapshot(root)
     targets = [root / "device", root / "pyproject.toml", device.agent_dir]
     for target in targets[:swapped]:  # the last one set aside, its successor not yet in place
@@ -1576,3 +1573,220 @@ def test_recovery_at_boot_is_tried_again_before_giving_up(tmp_path, monkeypatch,
     assert updater.main(["x", "recover"]) == code
     assert device.paths.state_file.exists() is (code == 1), "a failed recovery keeps its record"
     assert capsys.readouterr().out.count("the record is kept") == failures
+
+
+# --- the disk decides, not the record (review of 4c64cf5) ---------------------
+
+
+def damaged(record: dict) -> dict[str, bytes]:
+    """Ways a record can lose what it said without lying about the phase."""
+    return {
+        "empty": b"",
+        "torn": json.dumps(record).encode()[:-9],
+        "phase-only": json.dumps({"phase": record["phase"]}).encode(),
+        "no-targets": json.dumps({**record, "targets": []}).encode(),
+        "one-target": json.dumps({**record, "targets": record["targets"][:1]}).encode(),
+    }
+
+
+@pytest.mark.parametrize("behaviour", [{}, {"0.1.15": "frozen"}], ids=["kept", "rolled-back"])
+@pytest.mark.parametrize("leftover", [False, True], ids=["clean", "leftover-of-an-earlier-commit"])
+def test_damaged_record_at_any_step_still_ends_on_one_whole_release(
+        tmp_path, monkeypatch, behaviour, leftover) -> None:
+    def fresh(name):
+        device = Device(tmp_path / name)
+        if leftover:
+            stale = updater.collecting_name(device.paths) / "1-pyproject.toml"
+            stale.parent.mkdir(parents=True)
+            stale.write_bytes(b'version = "0.0.9"\n')
+        device.request(release("0.1.15"), "0.1.15")
+        return device, FakeSystem(device, behaviour)
+
+    checked = 0
+    for step in range(run_cut_at(*fresh("whole"), monkeypatch, None)):
+        device, system = fresh(f"cut{step}")
+        run_cut_at(device, system, monkeypatch, step)
+        if not device.paths.state_file.exists():
+            continue
+        record = json.loads(device.paths.state_file.read_text())
+        for kind, body in damaged(record).items():
+            copy = Device.__new__(Device)
+            home = tmp_path / f"{kind}{step}"
+            shutil.copytree(tmp_path / f"cut{step}", home)
+            copy.paths = updater.Paths(home / "opt", home / "etc" / "update", home / "run", home / "sbin" / "u")
+            copy.agent_dir = home / device.agent_dir.relative_to(tmp_path / f"cut{step}")
+            # Absolute paths in the record belong to the copy as well.
+            here, there = (json.dumps(str(tmp_path / name))[1:-1].encode() for name in (f"cut{step}", home.name))
+            copy.paths.state_file.write_bytes(body.replace(here, there))
+
+            updater.recover(copy.paths)
+
+            versions = installed_everywhere(copy)
+            assert len(versions) == 1, (step, kind, versions)
+            assert updater.release_problem(copy.paths) is None, (step, kind)
+            assert not copy.paths.state_file.exists(), (step, kind)
+            assert not [p for p in copy.paths.install_root.rglob("*.update-*")], (step, kind)
+            if record["phase"] != "committed":
+                assert versions == {"0.1.14"}, (step, kind, "nobody accepted the new release")
+            checked += 1
+    assert checked > 50
+
+
+@pytest.mark.parametrize("record", [
+    {"phase": "installing"}, {"phase": "installing", "targets": []}, {"phase": "verifying", "targets": [1]},
+    {"phase": "verifying", "targets": "device"}, {"phase": "restart-pending"}, {"phase": "committed"},
+], ids=str)
+@pytest.mark.parametrize("comeback", ["boot", "running"])
+def test_device_program_that_was_set_aside_is_found_without_the_records_help(tmp_path, record, comeback) -> None:
+    device = Device(tmp_path)
+    program = device.paths.install_root / "device"
+    before = snapshot(device.paths.install_root)
+    os.rename(program, updater.old_name(program))
+    device.paths.work.mkdir(exist_ok=True)
+    device.paths.state_file.write_text(json.dumps(record))
+
+    if comeback == "boot":
+        updater.recover(device.paths)
+    else:
+        assert updater.recover_running(device.paths, FakeSystem(device))[0]
+
+    assert snapshot(device.paths.install_root) == before
+
+
+def test_failed_spare_copy_does_not_decide_the_next_update(tmp_path, monkeypatch) -> None:
+    """Codex, finding 2: previous.new of one run was read as the approval of the next."""
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    real = os.rename
+
+    def no_spare(source, destination):
+        if Path(destination).parent == updater.collecting_name(device.paths):
+            raise OSError("Input/output error")
+        real(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater.os, "rename", no_spare)
+        ok, message = updater.apply(device.paths, FakeSystem(device))
+    assert ok and "previous release was not kept" in message
+    device.request(release("0.1.16"), "0.1.16")
+
+    def cut(source, destination):
+        real(source, destination)
+        if Path(destination) == updater.old_name(device.paths.install_root / "device"):
+            raise Cut
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater.os, "rename", cut)
+        with pytest.raises(Cut):
+            updater.apply(device.paths, FakeSystem(device))
+    device.paths.state_file.write_bytes(b"")
+
+    updater.recover(device.paths)
+
+    assert installed_everywhere(device) == {"0.1.15"}
+
+
+def lose(device, what: str) -> None:
+    root = device.paths.install_root
+    if what == "program":
+        shutil.rmtree(root / "device")
+    elif what == "player":
+        (root / "device/player/stream_player.py").unlink()
+    elif what == "pyproject":
+        (root / "pyproject.toml").unlink()
+    elif what == "agent":
+        shutil.rmtree(device.agent_dir)
+    elif what == "agent-other-version":
+        (device.agent_dir / "__init__.py").write_text('__version__ = "0.1.9"\n')
+
+
+LOSSES = ["program", "player", "pyproject", "agent", "agent-other-version"]
+
+
+@pytest.mark.parametrize("what", LOSSES)
+@pytest.mark.parametrize("phase", ["verifying", "restart-pending", "committed"])
+def test_record_stays_when_no_whole_release_can_be_put_back(tmp_path, what, phase) -> None:
+    device = Device(tmp_path)
+    updater.save_state(device.paths, phase, command_id="cmd-1", from_version="0.1.14", to_version="0.1.15", targets=[])
+    lose(device, what)
+    system = FakeSystem(device)
+
+    with pytest.raises(updater.UpdateError):
+        updater.recover(device.paths)
+    with pytest.raises(updater.UpdateError):
+        updater.recover_running(device.paths, system)
+
+    assert device.paths.state_file.exists() and system.restart_attempts == 0
+    if device.paths.result_file.exists():
+        assert device.result()["ok"] is False and "could not be undone" in device.result()["message"]
+
+
+@pytest.mark.parametrize("what", LOSSES)
+def test_installation_that_is_not_whole_is_not_updated(tmp_path, what) -> None:
+    """Its undo could never be confirmed. It needs a full install."""
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    lose(device, what)
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "installed release is not whole" in message and system.restart_attempts == 0
+
+
+def test_whole_release_of_the_wrong_version_is_no_undo(tmp_path) -> None:
+    device = Device(tmp_path, version="0.1.15")
+    updater.save_state(device.paths, "verifying", command_id="cmd-1", from_version="0.1.14", to_version="0.1.15")
+
+    with pytest.raises(updater.UpdateError, match="0.1.15 is on disk instead of 0.1.14"):
+        updater.recover(device.paths)
+
+    assert device.paths.state_file.exists() and "could not be undone" in device.result()["message"]
+
+
+def test_rollback_that_cannot_be_completed_says_so_and_is_tried_again(tmp_path, monkeypatch) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device, {"0.1.15": "frozen"})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater, "restore", lambda _targets: [])
+        ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "could not be undone" in message and "back on" not in message
+    assert system.restarts == 1 and device.paths.state_file.exists()
+
+    done, _ = updater.recover_running(device.paths, FakeSystem(device))
+
+    assert done and installed_everywhere(device) == {"0.1.14"}
+
+
+def test_cleanup_command_reports_a_failed_recovery_instead_of_crashing(tmp_path, monkeypatch, capsys) -> None:
+    device = Device(tmp_path)
+    updater.save_state(device.paths, "verifying", targets=[])
+    lose(device, "program")
+    monkeypatch.setenv("STREAM_HUB_INSTALL_ROOT", str(device.paths.install_root))
+
+    assert updater.main(["x", "recover", "--restart"]) == 1
+    assert "the record is kept" in capsys.readouterr().out and device.paths.state_file.exists()
+
+
+@pytest.mark.parametrize("status", ["idle", "playing"])
+def test_late_proof_does_not_bridge_a_gap(tmp_path, status) -> None:
+    """Codex, finding 3: reports at 0, 3 and 24 s passed because the last one had just come in."""
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+
+    ok, _ = updater.apply(device.paths, Timeline(device, {t: (status, n) for n, t in enumerate((0, 3, 24))}, status))
+
+    assert not ok and installed_everywhere(device) == {"0.1.14"}
+
+
+def test_late_proof_starts_a_new_watch_that_can_still_succeed(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    reports = playing(0, 3, *range(24, 400, 5))
+
+    ok, message = updater.apply(device.paths, Timeline(device, reports, "playing"))
+
+    assert ok and int(re.search(r"verified in (\d+)s", message).group(1)) >= 44

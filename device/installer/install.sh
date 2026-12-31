@@ -16,6 +16,20 @@ fail() { printf '\n[stream-hub-install] ERROR: %s\n' "$*" >&2; exit 1; }
 [[ "${EUID}" -eq 0 ]] || fail "Run as root: sudo ./install.sh"
 command -v apt-get >/dev/null || fail "This installer currently supports Debian/Ubuntu systems"
 id "${PLAYER_USER}" >/dev/null 2>&1 || fail "Player user '${PLAYER_USER}' does not exist"
+case "$(systemctl show -p ActiveState --value stream-hub-update.service 2>/dev/null || true)" in
+  active|activating|deactivating) fail "A remote update is running; try again when it has finished" ;;
+esac
+
+# A full install replaces everything a remote update touches. What an earlier,
+# interrupted update left behind would make the next boot put the old release
+# back over this one. The record goes first: without it the rest is harmless.
+forget_interrupted_update() {
+  rm -f "${INSTALL_ROOT}/update/state.json"
+  rm -rf "${INSTALL_ROOT}/update/previous.new" \
+    "${INSTALL_ROOT}"/device.update-{old,new,failed} \
+    "${INSTALL_ROOT}"/pyproject.toml.update-{old,new,failed} \
+    "${INSTALL_ROOT}"/venv/lib/python*/site-packages/stream_agent.update-{old,new,failed}
+}
 
 log "Installing operating-system packages"
 export DEBIAN_FRONTEND=noninteractive
@@ -108,6 +122,7 @@ visudo -cf /etc/sudoers.d/stream-hub-agent >/dev/null
 
 log "Installing the remote update service"
 STREAM_HUB_SOURCE_ROOT="${SOURCE_ROOT}" bash "${SOURCE_ROOT}/device/installer/update/install_updater.sh"
+forget_interrupted_update
 
 systemctl daemon-reload
 install -m 0755 "${SOURCE_ROOT}/device/installer/audio/usb_audio_level.py" /usr/local/sbin/stream-hub-usb-audio
