@@ -50,6 +50,7 @@ AGENT_PACKAGE = "device/agent/stream_agent"
 UPDATER_IN_PACKAGE = "device/installer/update/stream_hub_update.py"
 UNDO_PHASES = ("installing", "verifying", "rolling-back")
 RESTART_PENDING = "restart-pending"
+KNOWN_PHASES = (*UNDO_PHASES, RESTART_PENDING, "committed")
 NOTHING_TO_PLAY = ("idle",)
 # What a device is asked to show after a restart.
 PLAYING = "playing"   # playback that moves
@@ -57,6 +58,8 @@ IDLE = "idle"         # nothing to play, and a player that keeps saying so
 ALIVE = "alive"       # services and agent up; used when only a restart is being confirmed
 OBSERVE_SECONDS = 30
 RESTART_ATTEMPTS = 2
+RECOVER_ATTEMPTS = 3
+RECOVER_PAUSE_SECONDS = 2.0
 RECOVER_VERIFY_SECONDS = 60
 SERVICES = ("stream-agent.service", "stream-player.service")
 
@@ -121,6 +124,7 @@ class Sample:
     restarts: int = 0
     progress: int | None = None
     status: str | None = None
+    report: str | None = None  # time stamp of the player's report; tells two reports apart
 
 
 def utc_now() -> str:
@@ -425,6 +429,7 @@ class System:
         if self.restarted_at is not None and written < self.restarted_at:
             return Sample("player has not reported since the restart", restarts, status=status)
         count = progress.get("count") if isinstance(progress.get("count"), int) else None
+        report = str(progress.get("at") or state.get("updated_at"))
         if expect == PLAYING:
             if status != "playing":
                 return Sample(f"player is not playing (status={status})", restarts, count, status)
@@ -439,7 +444,42 @@ class System:
                 return Sample(f"player is neither idle nor playing (status={status})", restarts, count, status)
             if age > STATE_FRESH_SECONDS:
                 return Sample("player stopped reporting", restarts, count, status)
-        return Sample(None, restarts, count, status)
+        return Sample(None, restarts, count, status, report)
+
+
+def read_record(paths: Paths) -> dict[str, Any] | None:
+    """The record of an unfinished run. None only when there is no such file.
+
+    A record that is there but cannot be made out still means a run was cut
+    short. What it was doing is then read from what it left on disk, because
+    treating it as "nothing to do" could leave half a release in place.
+    """
+    try:
+        text = paths.state_file.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise UpdateError(f"record of the last run cannot be read: {type(exc).__name__}") from exc
+    try:
+        state = json.loads(text.decode("utf-8"))
+        if isinstance(state, dict) and state.get("phase") in KNOWN_PHASES:
+            return state
+    except ValueError:
+        pass
+    agents = {
+        path.with_name("stream_agent")
+        for path in (paths.install_root / "venv").glob("lib/python*/site-packages/stream_agent*")
+        if path.name in ("stream_agent", "stream_agent.update-old")
+    }
+    targets = [paths.install_root / "device", paths.install_root / "pyproject.toml", *sorted(agents)]
+    # Setting the old release aside only starts after the new one was accepted.
+    accepted = collecting_name(paths).exists()
+    return {
+        "phase": "committed" if accepted else "rolling-back",
+        "targets": [str(target) for target in targets],
+        "from_version": "the previous release", "to_version": "a new release",
+        "success": "updated", "rebuilt": True,
+    }
 
 
 def save_state(paths: Paths, phase: str, **details: Any) -> None:
@@ -496,13 +536,17 @@ def restore(targets: list[Path]) -> list[str]:
     return restored
 
 
+def collecting_name(paths: Paths) -> Path:
+    return paths.previous.with_name(paths.previous.name + ".new")
+
+
 def keep_previous(paths: Paths, targets: list[Path]) -> None:
     """After a commit, the replaced release stays on disk for a manual return.
 
     Collected beside the old copy and swapped in at the end, so a run that is
     cut short can be finished later without losing either copy.
     """
-    collecting = paths.previous.with_name(paths.previous.name + ".new")
+    collecting = collecting_name(paths)
     for index, target in enumerate(targets):
         kept = old_name(target)
         if kept.exists():
@@ -516,37 +560,69 @@ def keep_previous(paths: Paths, targets: list[Path]) -> None:
 
 
 def wait_until_healthy(system: System, expect: str, timeout: float) -> tuple[bool, str]:
-    """Watch the device. True once it has shown what is expected for long enough."""
+    """Watch the device. True once it has shown what is expected for long enough.
+
+    What counts is one unbroken stretch of SETTLE_SECONDS, measured from the
+    first good sample, not from the restart. Within it the player has to keep
+    proving itself: a playing one by a position that moves on, an idle one by
+    writing new reports. Reading the same report twice proves nothing, so the
+    release is only accepted at a moment when new proof has just come in. A
+    player that dies after its first good reports therefore never passes.
+
+    The stretch starts over after a problem, a restart, a change of status, a
+    counter that went back, or a gap in the proof.
+    """
     started = system.clock()
     first_restarts: int | None = None
-    first_progress: int | None = None
+    previous: Sample | None = None
+    since = renewed_at = started
+    renewals = 0
     reason = "no sample taken"
     while True:
-        elapsed = system.clock() - started
         sample = system.sample(expect)
+        now = system.clock()
         if first_restarts is None:
             first_restarts = sample.restarts
         if sample.restarts - first_restarts >= 2:
             return False, "a service keeps restarting"
         # An idle device that was given something to play must show it, too.
-        need_playback = expect == PLAYING or (expect == IDLE and sample.status == "playing")
-        if sample.problem is None:
-            if sample.progress is not None and (first_progress is None or sample.progress < first_progress):
-                first_progress = sample.progress
-            moved = (
-                not need_playback
-                or (sample.progress is not None and first_progress is not None
-                    and sample.progress - first_progress >= REQUIRED_PROGRESS)
-            )
-            if moved and elapsed >= SETTLE_SECONDS:
-                return True, f"verified in {round(elapsed)}s"
-            reason = "playback position is not advancing" if not moved else "still settling"
-        else:
-            # Movement must be seen in one unbroken stretch: a release that
-            # plays a few seconds, drops out and starts again must not add up.
+        moving = expect == PLAYING or (expect == IDLE and sample.status == "playing")
+        if sample.problem is not None:
+            previous = None
             reason = sample.problem
-            first_progress = None
-        if elapsed >= timeout:
+        else:
+            renewed = False
+            if previous is not None and expect != ALIVE:
+                if moving:
+                    renewed = (sample.progress is not None and previous.progress is not None
+                               and sample.progress > previous.progress)
+                else:
+                    renewed = sample.report is not None and sample.report != previous.report
+            broken = (
+                previous is None
+                or sample.restarts != previous.restarts
+                or (expect != ALIVE and (
+                    sample.status != previous.status
+                    or (moving and (sample.progress or 0) < (previous.progress or 0))
+                    or (not renewed and now - renewed_at > STATE_FRESH_SECONDS)
+                ))
+            )
+            if broken:
+                since = renewed_at = now
+                renewals = 0
+                renewed = False
+            elif renewed:
+                renewed_at = now
+                renewals += 1
+            previous = sample
+            settled = now - since >= SETTLE_SECONDS
+            if settled and (expect == ALIVE or (renewed and renewals >= REQUIRED_PROGRESS)):
+                return True, f"verified in {round(now - started)}s"
+            if expect == ALIVE or (renewed and not settled):
+                reason = "still settling"
+            elif not renewed:
+                reason = "playback position is not advancing" if moving else "player does not keep reporting"
+        if now - started >= timeout:
             return False, reason
         system.sleep(SAMPLE_SECONDS)
 
@@ -627,8 +703,8 @@ def recover(paths: Paths) -> str:
     The record of the run is removed last, so a recovery that is itself cut
     short is repeated the next time.
     """
-    state = read_json(paths.state_file)
-    if not state:
+    state = read_record(paths)
+    if state is None:
         return "nothing to recover"
     phase = state.get("phase")
     if phase == "committed":
@@ -668,7 +744,7 @@ def recover_running(paths: Paths, system: System) -> tuple[bool, str]:
     seen running the release that is on disk, so a rollback that did not come
     up is tried again by the next run instead of being forgotten.
     """
-    state = read_json(paths.state_file) or {}
+    state = read_record(paths) or {}
     phase = state.get("phase")
     if phase not in UNDO_PHASES and phase != RESTART_PENDING:
         return True, recover(paths)
@@ -734,7 +810,8 @@ def expectation(system: System) -> str:
     started = system.clock()
     first_count: int | None = None
     claimed = False
-    reports = set()
+    last_idle: Any = None
+    idle_renewed = False
     while True:
         state = system.player_state()
         status = state.get("status")
@@ -747,17 +824,20 @@ def expectation(system: System) -> str:
                 first_count = count
             elif count > first_count:
                 return PLAYING
-        if status in NOTHING_TO_PLAY:
-            reports.add(state.get("updated_at"))
+        idle = state.get("updated_at") if status in NOTHING_TO_PLAY else None
+        idle_renewed = idle is not None and last_idle is not None and idle != last_idle
+        last_idle = idle
         if system.clock() - started >= OBSERVE_SECONDS:
             break
         system.sleep(SAMPLE_SECONDS)
-    # An idle player rewrites its state every second. Seeing that happen is
-    # better evidence than a time stamp, which depends on the device clock.
-    if status in NOTHING_TO_PLAY and fresh and len(reports) > 1:
+    # An idle player rewrites its state every second. Seeing that happen, up to
+    # the last look, is better evidence than the age of a time stamp.
+    if idle_renewed and fresh:
         return IDLE
     if claimed and status == "playing" and fresh:
         said = "it reports playing but the position does not move"
+    elif fresh and status in NOTHING_TO_PLAY:
+        said = f"status={status}, but its player stopped reporting"
     elif fresh:
         said = f"status={status}"
     else:
@@ -769,7 +849,12 @@ def expectation(system: System) -> str:
 
 
 def apply(paths: Paths, system: System) -> tuple[bool, str]:
-    clean, leftover = recover_running(paths, system)
+    recorded = True
+    try:
+        clean, leftover = recover_running(paths, system)
+    except (UpdateError, OSError) as exc:
+        # The record stays exactly as it is; the next run tries again.
+        clean, leftover, recorded = False, str(exc) or type(exc).__name__, False
     request = read_request(paths)
     from_version = installed_version(paths.install_root)
 
@@ -783,13 +868,14 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         remove(paths.state_file)
         return ok, message
 
-    if not clean:
+    if not clean and recorded:
         # The cleanup that runs after this one reports under the record's
         # command. That must be the one the panel is waiting for now.
         save_state(
             paths, RESTART_PENDING, command_id=request.command_id, to_version=request.version,
             failure=f"update to {request.version} refused: an earlier update is not cleaned up",
         )
+    if not clean:
         return answer(False, f"update to {request.version} refused: an earlier update is not cleaned up ({leftover})")
 
     try:
@@ -929,8 +1015,17 @@ def main(arguments: list[str]) -> int:
                 done, outcome = recover_running(paths, System(paths))
                 print(outcome)
                 return 0 if done else 1
-            print(recover(paths))
-            return 0
+            # At boot. The services start afterwards whatever comes of this: a
+            # device that may play is worth more than one that is kept dark.
+            for attempt in range(RECOVER_ATTEMPTS):
+                try:
+                    print(recover(paths))
+                    return 0
+                except (UpdateError, OSError) as exc:
+                    print(f"recovery failed, the record is kept: {exc or type(exc).__name__}")
+                    if attempt + 1 < RECOVER_ATTEMPTS:
+                        time.sleep(RECOVER_PAUSE_SECONDS)
+            return 1
         if action != "apply":
             print(f"unknown action: {action}")
             return 2

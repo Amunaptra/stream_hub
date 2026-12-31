@@ -1049,7 +1049,7 @@ def test_release_that_hangs_on_an_idle_device_is_undone(tmp_path) -> None:
             self.needs.append(expect)
             if self.device.version() == "0.1.15":
                 return updater.Sample("player stopped reporting", 0, None, "idle")
-            return updater.Sample(None, 0, None, "idle")
+            return updater.Sample(None, 0, None, "idle", report=str(self.now))
 
     ok, message = updater.apply(device.paths, Hangs(device, before="idle"))
 
@@ -1345,3 +1345,234 @@ def test_full_disk_is_noticed_before_anything_is_touched(tmp_path, monkeypatch) 
 
     assert not ok and "not enough free disk space" in message
     assert device.version() == "0.1.14" and system.restart_attempts == 0
+
+
+# --- the proof has to keep coming (review of 3c53027, B1 and B2) --------------
+
+
+class Timeline(FakeSystem):
+    """The real sampling logic on a simulated clock.
+
+    `reports` maps seconds after the restart to what the new player writes
+    then: (status, count). Whatever is not written stays as it was, as a state
+    file does. The old release always comes back healthy.
+    """
+
+    def __init__(self, device: Device, reports: dict[int, tuple[str, int]], before: str):
+        super().__init__(device, before=before)
+        self.reports = reports
+        self.old = {t: (before, t // 5) for t in range(0, 400, 1 if before == "idle" else 5)}
+
+    def restart_services(self):
+        super().restart_services()
+        self.base = datetime.now(timezone.utc)
+        self.started = self.now
+        self.probe = Probe(self.device.paths)
+        self.probe.restarted_at = self.base
+
+    def sample(self, expect):
+        elapsed = self.now - self.started
+        reports = self.reports if self.device.version() == "0.1.15" else self.old
+        written = [t for t in reports if t <= elapsed]
+        state_file = self.device.paths.runtime / "player-state.json"
+        state_file.unlink(missing_ok=True)
+        if written:
+            status, count = reports[max(written)]
+            since = max([t for t in written if reports[t][0] != status], default=-1)
+            stamp = (self.base + timedelta(seconds=max(written))).isoformat()
+            entered = (self.base + timedelta(seconds=min(t for t in written if t > since))).isoformat()
+            state_file.write_text(json.dumps({
+                "status": status, "updated_at": stamp if status == "idle" else entered,
+                "progress": {"count": count, "at": stamp},
+            }))
+        base = self.base
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return base + timedelta(seconds=elapsed)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(updater, "datetime", Clock)
+            return self.probe.sample(expect)
+
+
+def idle(*times) -> dict:
+    return {t: ("idle", 0) for t in times}
+
+
+def playing(*times) -> dict:
+    return {t: ("playing", n) for n, t in enumerate(times)}
+
+
+@pytest.mark.parametrize(
+    ("before", "reports"),
+    [
+        ("idle", idle(6)),
+        ("idle", idle(*range(0, 18))),
+        ("playing", playing(0, 6, 12)),
+        ("playing", playing(0, 5, 10, 15)),
+        ("playing", {**playing(0, 5, 10), **{t: ("playing", 2) for t in range(15, 400, 5)}}),
+        ("idle", {**idle(*range(0, 10)), 10: ("playing", 0), 15: ("playing", 1)}),
+    ],
+    ids=["B1-one-idle-report", "idle-dies-after-17s", "B2-two-steps-then-silence", "dies-before-settling",
+         "picture-freezes-reports-go-on", "idle-gets-a-stream-and-dies"],
+)
+def test_release_whose_player_dies_after_good_first_reports_is_undone(tmp_path, before, reports) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+
+    ok, message = updater.apply(device.paths, Timeline(device, reports, before))
+
+    assert not ok and message.endswith("; back on 0.1.14"), message
+    assert installed_everywhere(device) == {"0.1.14"}
+    assert not device.paths.state_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("before", "reports", "seconds"),
+    [
+        ("idle", idle(*range(0, 400)), 21),
+        ("playing", playing(*range(0, 400, 5)), 21),
+        ("idle", idle(*range(40, 400)), 63),
+        ("playing", playing(*range(40, 400, 5)), 63),
+        ("playing", playing(*range(0, 400, 17)), 36),
+        ("playing", {**playing(0, 5, 10), **{t: ("playing", t // 5) for t in range(60, 400, 5)}}, 81),
+        ("idle", {**idle(*range(0, 12)), **{t: ("playing", t // 5) for t in range(12, 400, 5)}}, 33),
+    ],
+    ids=["idle", "playing", "idle-late", "playing-late", "playing-slow-changes", "playing-after-a-gap",
+         "idle-gets-a-stream"],
+)
+def test_healthy_release_is_kept_once_it_has_proved_itself_long_enough(tmp_path, before, reports, seconds) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+
+    ok, message = updater.apply(device.paths, Timeline(device, reports, before))
+
+    assert ok and installed_everywhere(device) == {"0.1.15"}, message
+    took = int(re.search(r"verified in (\d+)s", message).group(1))
+    assert seconds <= took <= seconds + 6, "a late start or a gap starts the watch over"
+
+
+def test_idle_player_that_dies_during_the_watch_before_the_update_is_refused(tmp_path) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+    stamps = [(datetime.now(timezone.utc) + timedelta(milliseconds=n)).isoformat() for n in range(4)]
+    system.player_state = lambda: {"status": "idle", "updated_at": stamps.pop(0) if len(stamps) > 1 else stamps[0]}
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "its player stopped reporting" in message and system.restart_attempts == 0
+
+
+def test_confirmed_restart_needs_live_services_for_the_whole_stretch() -> None:
+    class Scripted:
+        def __init__(self, samples):
+            self.now, self.samples = 0.0, iter(samples)
+
+        def clock(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += seconds
+
+        def sample(self, _expect):
+            return next(self.samples, updater.Sample(None, 0, None, "reconnecting"))
+
+    down = updater.Sample("agent does not answer its health check", 0)
+
+    ok, detail = updater.wait_until_healthy(Scripted([down] * 6), "alive", 60)
+
+    assert ok and detail == "verified in 39s", "20 seconds after the services came up, not after the restart"
+
+
+# --- a record that cannot be read (B4) ---------------------------------------
+
+
+@pytest.mark.parametrize("damage", [b"", b'{"phase": "verif', b"\xff\x00\x00", b"[]", b'{"phase": "?"}'])
+@pytest.mark.parametrize("swapped", [1, 2, 3])
+def test_unreadable_record_still_undoes_what_was_left_half_done(tmp_path, damage, swapped) -> None:
+    device = Device(tmp_path)
+    root = device.paths.install_root
+    real = root / "venv" / "lib" / "python3.10" / "site-packages"
+    real.mkdir(parents=True)
+    os.rename(device.agent_dir, real / "stream_agent")
+    device.agent_dir = real / "stream_agent"
+    before = snapshot(root)
+    targets = [root / "device", root / "pyproject.toml", device.agent_dir]
+    for target in targets[:swapped]:  # the last one set aside, its successor not yet in place
+        os.rename(target, updater.old_name(target))
+    for target in targets[: swapped - 1]:
+        target.mkdir() if target.suffix == "" else target.write_bytes(b"new")
+    device.paths.work.mkdir(exist_ok=True)
+    device.paths.state_file.write_bytes(damage)
+
+    outcome = updater.recover(device.paths)
+
+    assert "undone" in outcome
+    assert snapshot(root) == before
+    assert not device.paths.state_file.exists()
+
+
+def test_unreadable_record_of_an_accepted_release_does_not_mix_two_releases(tmp_path, monkeypatch) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    real = os.rename
+    moved = []
+
+    def cut(source, destination):
+        real(source, destination)
+        if "previous.new" in str(destination):
+            moved.append(destination)
+            raise Cut
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater.os, "rename", cut)
+        with pytest.raises(Cut):
+            updater.apply(device.paths, FakeSystem(device))
+    assert moved
+    device.paths.state_file.write_bytes(b"")
+
+    updater.recover(device.paths)
+
+    assert installed_everywhere(device) == {"0.1.15"}
+
+
+def test_record_that_cannot_be_opened_is_kept_and_the_update_answered(tmp_path, monkeypatch) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15"), "0.1.15")
+    updater.save_state(device.paths, "verifying", command_id="cmd-old", targets=[])
+    record = device.paths.state_file.read_bytes()
+    system = FakeSystem(device)
+
+    def broken(_paths):
+        raise updater.UpdateError("record of the last run cannot be read: OSError")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(updater, "read_record", broken)
+        ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "cannot be read" in message and device.result()["command_id"] == "cmd-1"
+    assert device.paths.state_file.read_bytes() == record and system.restart_attempts == 0
+
+
+@pytest.mark.parametrize(("failures", "code"), [(0, 0), (2, 0), (3, 1)])
+def test_recovery_at_boot_is_tried_again_before_giving_up(tmp_path, monkeypatch, capsys, failures, code) -> None:
+    device = Device(tmp_path)
+    updater.save_state(device.paths, "verifying", targets=[])
+    monkeypatch.setenv("STREAM_HUB_INSTALL_ROOT", str(device.paths.install_root))
+    monkeypatch.setattr(updater.time, "sleep", lambda _seconds: None)
+    real, tries = updater.recover, []
+
+    def flaky(paths):
+        tries.append(paths)
+        if len(tries) <= failures:
+            raise OSError("Input/output error")
+        return real(paths)
+
+    monkeypatch.setattr(updater, "recover", flaky)
+
+    assert updater.main(["x", "recover"]) == code
+    assert device.paths.state_file.exists() is (code == 1), "a failed recovery keeps its record"
+    assert capsys.readouterr().out.count("the record is kept") == failures

@@ -1,7 +1,9 @@
 [Unit]
 Description=Undo a Stream Hub update that was interrupted
 Documentation=https://github.com/Amunaptra/stream_hub
-# Before the services start, so they never run a half-installed release.
+# Before the services start, so they do not run a half-installed release.
+# Ordering only, on purpose: if recovery itself fails, the services still
+# start. A device that may play is worth more than one that is kept dark.
 Before=stream-agent.service stream-player.service
 ConditionPathExists=/opt/stream-hub-device/update/state.json
 
