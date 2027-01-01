@@ -34,7 +34,8 @@ UPDATER_FILE = "device/installer/update/stream_hub_update.py"
 
 
 def player(version: str) -> bytes:
-    return f'from stream_agent import __version__\n\nRELEASE = "{version}"\n'.encode()
+    return (f'from stream_agent import __version__\n\n\ndef main():\n    return "{version}"\n\n\n'
+            'if __name__ == "__main__":\n    raise SystemExit(main())\n').encode()
 
 
 def release(version: str, **extra: bytes) -> dict[str, bytes]:
@@ -82,6 +83,12 @@ class Device:
         self.paths.runtime.mkdir(parents=True)
         self.paths.updater.parent.mkdir(parents=True)
         self.paths.updater.write_bytes(b"# updater 1\n")
+        self.seal()
+
+    def seal(self) -> None:
+        """What install_updater.sh does once the files are in place."""
+        root = self.paths.install_root
+        updater.write_file_list(root, updater.file_digests(root), updater.installed_version(root))
 
     def request(self, files: dict[str, bytes], version: str, *, command_id: str = "cmd-1",
                 digest: str | None = None, package: bytes | None = None) -> bytes:
@@ -823,6 +830,7 @@ def test_power_cut_after_the_decision_to_keep_finishes_the_commit(tmp_path) -> N
     updater.save_state(device.paths, "committed", command_id="cmd-9", targets=[str(target)])
     os.rename(target, updater.old_name(target))
     target.write_bytes(b'version = "0.1.15"\n')
+    device.seal()
 
     outcome = updater.recover(device.paths)
 
@@ -1833,6 +1841,7 @@ def real_device(tmp_path) -> Device:
         (device.paths.install_root / name).write_bytes(body)
         if name.startswith(updater.AGENT_PACKAGE):
             (device.agent_dir / Path(name).name).write_bytes(body)
+    device.seal()
     return device
 
 
@@ -1863,12 +1872,12 @@ def test_any_damaged_agent_file_is_seen(tmp_path, name, how) -> None:
     whole = installed.read_bytes()
     damage(installed)
     assert updater.release_problem(device.paths), "installed copy"
-    if how == "half":
-        return  # a file cut between two statements can still be valid code
     installed.write_bytes(whole)
     assert updater.release_problem(device.paths) is None
     damage(device.paths.install_root / updater.AGENT_PACKAGE / name)
-    assert updater.code_problem(device.paths.install_root), "device program"
+    assert updater.release_problem(device.paths), "device program"
+    if how != "half":  # cut between two statements it can still be valid code
+        assert updater.code_problem(device.paths.install_root), "as a new release"
 
 
 @pytest.mark.parametrize("name", [path.name for path in AGENT_SOURCES])
@@ -1975,6 +1984,7 @@ def test_library_the_device_does_not_have_stops_the_update(tmp_path, which) -> N
     else:
         (device.paths.install_root / main).write_bytes(needy)
         (device.agent_dir / "main.py").write_bytes(needy)
+        device.seal()
         device.request(release("0.1.15"), "0.1.15")
     system = FakeSystem(device)
     system.absent = {"uvicorn"}
@@ -1996,3 +2006,133 @@ def test_libraries_are_looked_up_in_the_device_environment(tmp_path) -> None:
 
     assert system.missing_modules(updater.outside_modules(ROOT)) == []
     assert system.missing_modules(["sys", "json", "no_such_library"]) == ["no_such_library"]
+
+
+# --- damage is found by comparing, not by guessing (review of e46f0ef) --------
+
+
+def cut_player() -> bytes:
+    """The piece Codex used: it compiles, but main() is gone."""
+    whole = (ROOT / updater.PLAYER_FILE).read_bytes()
+    piece = whole[:whole.index(b"\ndef main(") + 1]
+    compile(piece, "cut", "exec")
+    return piece
+
+
+def test_any_change_to_the_installed_player_is_seen(tmp_path) -> None:
+    device = real_device(tmp_path)
+    player_file = device.paths.install_root / updater.PLAYER_FILE
+    whole = player_file.read_bytes()
+    lines = whole.splitlines(True)
+    for step in range(1, 41):
+        player_file.write_bytes(b"".join(lines[:len(lines) * step // 41]))
+        assert updater.release_problem(device.paths) == f"{updater.PLAYER_FILE} is damaged or was changed"
+        at = len(whole) * step // 41
+        player_file.write_bytes(whole[:at] + bytes([whole[at] ^ 1]) + whole[at + 1:])
+        assert updater.release_problem(device.paths) == f"{updater.PLAYER_FILE} is damaged or was changed"
+    player_file.write_bytes(whole)
+    assert updater.release_problem(device.paths) is None
+
+
+@pytest.mark.parametrize("which", ["installed", "new"])
+def test_player_without_its_end_never_reaches_a_restart(tmp_path, which) -> None:
+    device = real_device(tmp_path)
+    files = real_release("0.1.15")
+    if which == "new":
+        files[updater.PLAYER_FILE] = cut_player()
+    else:
+        (device.paths.install_root / updater.PLAYER_FILE).write_bytes(cut_player())
+    device.request(files, "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "stream_player.py" in message and "refused" in message
+    assert system.restart_attempts == 0 and device.version() == "0.1.14"
+
+
+@pytest.mark.parametrize("comeback", ["boot", "running"])
+def test_old_player_damaged_during_the_update_is_not_reported_as_undone(tmp_path, monkeypatch, comeback) -> None:
+    device = real_device(tmp_path)
+    device.request(real_release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    def cut():
+        raise Cut
+
+    with monkeypatch.context() as patch:
+        patch.setattr(system, "restart_services", cut)
+        with pytest.raises(Cut):
+            updater.apply(device.paths, system)
+    (updater.old_name(device.paths.install_root / "device") / "player/stream_player.py").write_bytes(cut_player())
+
+    with pytest.raises(updater.UpdateError, match="stream_player.py is damaged"):
+        if comeback == "boot":
+            updater.recover(device.paths)
+        else:
+            updater.recover_running(device.paths, system)
+
+    assert device.paths.state_file.exists() and "could not be undone" in device.result()["message"]
+
+
+@pytest.mark.parametrize("content", [
+    None, b"", b"{", b"[]", b"{}", b'{"version": "0.1.14"}', b'{"version": "0.1.14", "files": []}',
+    b'{"version": "0.1.14", "files": {}}', b'{"version": "0.1.9", "files": {"pyproject.toml": "x"}}',
+])
+def test_release_without_a_usable_list_of_its_files_is_not_updated(tmp_path, content) -> None:
+    device = Device(tmp_path)
+    listed = device.paths.install_root / updater.FILE_LIST
+    listed.unlink()
+    if content is not None:
+        listed.write_bytes(content)
+    device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "installed release is not whole" in message and "list of its files" in message
+    assert system.restart_attempts == 0
+
+
+def test_every_update_brings_its_own_list_so_the_next_one_works(tmp_path) -> None:
+    device = Device(tmp_path)
+    for version in ("0.1.15", "0.1.16", "0.1.14"):
+        # A list that came in the package is not taken at its word.
+        device.request(release(version, **{updater.FILE_LIST: b'{"files": {}}'}), version)
+        ok, message = updater.apply(device.paths, FakeSystem(device))
+        assert ok, message
+        assert updater.release_problem(device.paths) is None
+        assert json.loads((device.paths.install_root / updater.FILE_LIST).read_text())["version"] == version
+
+
+def run_seal(device, source, monkeypatch) -> int:
+    monkeypatch.setenv("STREAM_HUB_INSTALL_ROOT", str(device.paths.install_root))
+    return updater.main(["x", "seal", str(source)])
+
+
+def test_install_by_hand_is_sealed_against_its_source(tmp_path, monkeypatch, capsys) -> None:
+    device = real_device(tmp_path)
+    listed = device.paths.install_root / updater.FILE_LIST
+    listed.unlink()
+    source = tmp_path / "source"
+    for name, body in real_release("0.1.14").items():
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_bytes(body)
+    (source / "device/agent/stream_agent/__pycache__").mkdir()
+    (source / "device/agent/stream_agent/__pycache__/main.pyc").write_bytes(b"x")
+
+    assert run_seal(device, source, monkeypatch) == 0
+    assert "0.1.14 is installed completely" in capsys.readouterr().out
+    assert updater.release_problem(device.paths) is None
+    # The same from the installed tree itself, as when the script is run again there.
+    assert run_seal(device, device.paths.install_root, monkeypatch) == 0
+
+    listed.unlink()
+    (device.agent_dir / "api.py").write_bytes(b"old = 1\n")
+    assert run_seal(device, source, monkeypatch) == 1
+    assert "api.py of the agent package is damaged or was changed" in capsys.readouterr().out
+    assert not listed.exists()
+
+    (source / updater.PLAYER_FILE).write_bytes(cut_player())
+    assert run_seal(device, source, monkeypatch) == 1
+    assert "does not hold a complete release" in capsys.readouterr().out

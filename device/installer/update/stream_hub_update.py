@@ -11,6 +11,8 @@ asking the agent that was just replaced.
     recover --restart  after the update service stops: the same, and restart
                        the services if a release had to be put back
 
+    seal SOURCE        after an install by hand: check it against SOURCE and
+                       list the SHA-256 of its files for later updates
     check              print a line and exit; proves that a new updater starts
 
 Standard library only. Must run on the device's system Python (3.10).
@@ -52,6 +54,9 @@ AGENT_ROOT = "device/agent"
 PLAYER_FILE = "device/player/stream_player.py"
 # What stream-agent.service loads: "stream_agent.main:APP".
 AGENT_ENTRY = ("stream_agent.main", "APP")
+# The SHA-256 of every file of the installed release. It lies inside the device
+# program, so it is replaced and put back together with what it describes.
+FILE_LIST = "device/installed-files.json"
 UPDATER_IN_PACKAGE = "device/installer/update/stream_hub_update.py"
 UNDO_PHASES = ("installing", "verifying", "rolling-back")
 RESTART_PENDING = "restart-pending"
@@ -272,11 +277,26 @@ def parse_program(tree: Path) -> dict[Path, ast.Module]:
     return parsed
 
 
+def starts_itself(module: ast.Module, names: set[str]) -> bool:
+    """Whether a script ends in the usual `if __name__ == "__main__":` that calls something it has."""
+    for statement in module.body:
+        if isinstance(statement, ast.If) and any(
+                isinstance(node, ast.Name) and node.id == "__name__" for node in ast.walk(statement.test)):
+            return any(
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in names
+                for inner in statement.body for node in ast.walk(inner)
+            )
+    return False
+
+
 def code_problem(tree: Path) -> str | None:
     """What keeps the services from loading the code in a device tree.
 
-    A version number says which release this is, not that all of it is there.
-    So everything the two services load is followed from file to file: what
+    Asked of a release before it is installed, when there is nothing yet to
+    compare it with. It catches one that was put together wrongly; whether the
+    code also works is for the watch after the restart to find out.
+
+    Everything the two services load is followed from file to file: what
     they start with, and every module and name that one file takes from
     another. The code is only read; as root it must never be imported.
     """
@@ -289,8 +309,8 @@ def code_problem(tree: Path) -> str | None:
     entry = module_file(root, AGENT_ENTRY[0])
     if entry is None or AGENT_ENTRY[1] not in names.get(entry, ()):
         return f"{AGENT_ENTRY[0]} is missing or has no {AGENT_ENTRY[1]}"
-    if all(isinstance(item, (ast.Import, ast.ImportFrom, ast.Expr)) for item in parsed[tree / PLAYER_FILE].body):
-        return "stream_player.py is empty"
+    if not starts_itself(parsed[tree / PLAYER_FILE], names[tree / PLAYER_FILE]):
+        return "stream_player.py does not start anything"
     for path, module in parsed.items():
         package = path.parent.relative_to(root).parts if root in path.parents else ()
         for node in ast.walk(module):
@@ -350,22 +370,63 @@ def release_problem(paths: Paths) -> str | None:
             return "the agent package is missing or incomplete"
         if found != version:
             return f"the agent package is {found} but the device program is {version}"
-    problem = code_problem(paths.install_root)
-    if problem:
-        return problem
-    # The services load the installed copy of the agent, not the one in the
-    # device program, so what was found good above must be what is there.
-    source = paths.install_root / AGENT_PACKAGE
-    for path in sorted(source.rglob("*.py")):
-        name = path.relative_to(source)
-        for agent in agents:
+    listed = read_json(paths.install_root / FILE_LIST) or {}
+    if listed.get("version") != version or not isinstance(listed.get("files"), dict):
+        return "it has no list of its files; install_updater.sh makes one"
+    return file_problem(paths, listed["files"], agents)
+
+
+def file_problem(paths: Paths, files: dict[str, Any], agents: list[Path]) -> str | None:
+    """The first installed file that is not, byte for byte, the one that was listed."""
+    for needed in (f"{AGENT_PACKAGE}/main.py", PLAYER_FILE, *PACKAGE_FILES):
+        if needed not in files:
+            return f"the list of its files does not have {needed}"
+    for name, digest in sorted(files.items()):
+        places = [(paths.install_root / name, name)]
+        if name.startswith(f"{AGENT_PACKAGE}/") and name.endswith(".py"):
+            # The services load this copy, not the one in the device program.
+            inside = name[len(AGENT_PACKAGE) + 1:]
+            places += [(agent / inside, f"{inside} of the agent package") for agent in agents]
+        for path, label in places:
             try:
-                same = (agent / name).read_bytes() == path.read_bytes()
+                found = hashlib.sha256(path.read_bytes()).hexdigest()
             except OSError:
-                return f"the agent package has no readable {name.as_posix()}"
-            if not same:
-                return f"{name.as_posix()} of the agent package is not the one of {version}"
+                return f"{label} is missing"
+            if found != digest:
+                return f"{label} is damaged or was changed"
     return None
+
+
+def file_digests(tree: Path) -> dict[str, str]:
+    """The files of a release as they lie in a source tree, without what Python leaves there."""
+    found = [tree / name for name in PACKAGE_FILES]
+    for path in (tree / "device").rglob("*"):
+        parts = path.relative_to(tree).parts
+        if path.is_file() and not any(part == "__pycache__" or part.endswith(".egg-info") for part in parts):
+            found.append(path)
+    names = {path.relative_to(tree).as_posix(): path for path in found}
+    names.pop(FILE_LIST, None)
+    return {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in sorted(names.items())}
+
+
+def write_file_list(tree: Path, files: dict[str, str], version: str) -> None:
+    listed = {name: digest for name, digest in files.items() if name != FILE_LIST}
+    atomic_json(tree / FILE_LIST, {"version": version, "files": listed}, 0o644)
+
+
+def seal(paths: Paths, source: Path) -> str:
+    """List the files of a release that was installed by hand, if it is the one in `source`."""
+    version = installed_version(source)
+    problem = code_problem(source)
+    if problem or version == "unknown":
+        raise UpdateError(f"{source} does not hold a complete release: {problem or 'no version'}")
+    files = file_digests(source)
+    agents = places_on_disk(paths)[2:]
+    problem = file_problem(paths, files, agents) if agents else "the agent package is missing"
+    if problem:
+        raise UpdateError(f"what is installed is not the release in {source}: {problem}")
+    write_file_list(paths.install_root, files, version)
+    return f"{version} is installed completely; {len(files)} files listed"
 
 
 def undo_problem(paths: Paths, from_version: Any) -> str | None:
@@ -1092,6 +1153,7 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         problem = code_problem(paths.staging)
         if problem:
             raise UpdateError(f"release is not complete: {problem}")
+        write_file_list(paths.staging, manifest["files"], request.version)
         agent_dir = system.agent_package_dir()
         targets = [paths.install_root / "device", paths.install_root / "pyproject.toml", agent_dir]
         for target in targets:
@@ -1225,8 +1287,15 @@ def main(arguments: list[str]) -> int:
     lock = locked(paths)
     if lock is None:
         print("another update is running")
-        return 0
+        return 1 if action == "seal" else 0
     with lock:
+        if action == "seal" and len(arguments) == 3:
+            try:
+                print(seal(paths, Path(arguments[2])))
+                return 0
+            except (UpdateError, OSError) as exc:
+                print(f"not ready for remote updates: {exc}")
+                return 1
         if action == "recover":
             if "--restart" in arguments[2:]:
                 try:

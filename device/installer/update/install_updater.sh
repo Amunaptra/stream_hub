@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Installs the root updater that remote updates rely on. Safe to run again.
 # Called by install.sh; run it on its own to add remote update to a device
-# that was installed before 0.1.14.
+# that was installed before 0.1.14, after the files of the release are in place.
+# Files that are changed by hand later need it again, or updates are refused.
 set -Eeuo pipefail
 
 readonly INSTALL_ROOT="/opt/stream-hub-device"
@@ -40,4 +41,8 @@ install -o root -g root -m 0440 "${candidate}" "${SUDOERS}"
 
 systemctl daemon-reload
 systemctl enable stream-hub-update-recover.service >/dev/null
+# An update can only be undone if the release it starts from is known to be
+# whole. Checks the installed files against this source and lists them.
+/usr/bin/python3 /usr/local/sbin/stream-hub-update seal "${SOURCE_ROOT}" \
+  || fail "the installed release does not match ${SOURCE_ROOT}"
 printf '[stream-hub-update-install] updater installed\n'

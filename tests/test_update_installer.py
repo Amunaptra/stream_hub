@@ -132,3 +132,12 @@ def test_full_install_forgets_the_record_only_once_the_new_release_is_in_place()
 
     assert text.index("\nforget_interrupted_update\n") > text.index("--force-reinstall")
     assert "A remote update is running" in text
+
+
+def test_installer_lists_the_installed_files_and_stops_if_they_do_not_match() -> None:
+    sealed = SETUP.index('/usr/bin/python3 /usr/local/sbin/stream-hub-update seal "${SOURCE_ROOT}"')
+
+    assert sealed > SETUP.index('"${INSTALL_ROOT}/update"'), "the lock lives in the work area"
+    assert SETUP[sealed:].splitlines()[1].strip().startswith("|| fail")
+    full = (INSTALLER / "install.sh").read_text(encoding="utf-8")
+    assert full.index("--force-reinstall") < full.index("install_updater.sh"), "files first, then their list"
