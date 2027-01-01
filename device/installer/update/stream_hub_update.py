@@ -17,6 +17,7 @@ Standard library only. Must run on the device's system Python (3.10).
 """
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
@@ -47,6 +48,10 @@ COMMAND_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PACKAGE_ROOTS = ("device/",)
 PACKAGE_FILES = ("pyproject.toml", "requirements-device.txt")
 AGENT_PACKAGE = "device/agent/stream_agent"
+AGENT_ROOT = "device/agent"
+PLAYER_FILE = "device/player/stream_player.py"
+# What stream-agent.service loads: "stream_agent.main:APP".
+AGENT_ENTRY = ("stream_agent.main", "APP")
 UPDATER_IN_PACKAGE = "device/installer/update/stream_hub_update.py"
 UNDO_PHASES = ("installing", "verifying", "rolling-back")
 RESTART_PENDING = "restart-pending"
@@ -230,6 +235,101 @@ def places_on_disk(paths: Paths) -> list[Path]:
     return [paths.install_root / "device", paths.install_root / "pyproject.toml", *sorted(agents)]
 
 
+def module_file(root: Path, name: str) -> Path | None:
+    base = root.joinpath(*name.split("."))
+    for candidate in (base / "__init__.py", base.with_name(base.name + ".py")):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def names_in(tree: ast.Module) -> set[str]:
+    """What other modules can import from this one."""
+    names: set[str] = set()
+    for statement in tree.body:
+        defined = isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for node in [statement] if defined else ast.walk(statement):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            elif isinstance(node, ast.alias):
+                names.add(node.asname or node.name.split(".")[0])
+            elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                names.add(node.id)
+    return names
+
+
+def parse_program(tree: Path) -> dict[Path, ast.Module]:
+    """The agent and the player of a device tree, parsed. Nothing in them is run."""
+    root = tree / AGENT_ROOT
+    parsed = {}
+    for path in [*sorted((root / "stream_agent").rglob("*.py")), tree / PLAYER_FILE]:
+        try:
+            parsed[path] = ast.parse(path.read_bytes(), path.name)
+        except OSError as exc:
+            raise UpdateError(f"{path.name} cannot be read") from exc
+        except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+            raise UpdateError(f"{path.name} does not parse") from exc
+    return parsed
+
+
+def code_problem(tree: Path) -> str | None:
+    """What keeps the services from loading the code in a device tree.
+
+    A version number says which release this is, not that all of it is there.
+    So everything the two services load is followed from file to file: what
+    they start with, and every module and name that one file takes from
+    another. The code is only read; as root it must never be imported.
+    """
+    root = tree / AGENT_ROOT
+    try:
+        parsed = parse_program(tree)
+    except UpdateError as exc:
+        return str(exc)
+    names = {path: names_in(module) for path, module in parsed.items()}
+    entry = module_file(root, AGENT_ENTRY[0])
+    if entry is None or AGENT_ENTRY[1] not in names.get(entry, ()):
+        return f"{AGENT_ENTRY[0]} is missing or has no {AGENT_ENTRY[1]}"
+    if all(isinstance(item, (ast.Import, ast.ImportFrom, ast.Expr)) for item in parsed[tree / PLAYER_FILE].body):
+        return "stream_player.py is empty"
+    for path, module in parsed.items():
+        package = path.parent.relative_to(root).parts if root in path.parents else ()
+        for node in ast.walk(module):
+            if isinstance(node, ast.Import):
+                wanted = [(item.name, None) for item in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = package[:len(package) - node.level + 1] if node.level else ()
+                source = ".".join([*base, *([node.module] if node.module else [])])
+                wanted = [(source, item.name) for item in node.names]
+            else:
+                continue
+            for source, name in wanted:
+                if source.split(".")[0] != "stream_agent":
+                    continue
+                found = module_file(root, source)
+                if found is None:
+                    return f"{path.name} needs {source}, which is missing"
+                if name in (None, "*") or name in names.get(found, ()) or module_file(root, f"{source}.{name}"):
+                    continue
+                return f"{path.name} needs {name} from {source}, which does not have it"
+    return None
+
+
+def outside_modules(tree: Path) -> list[str]:
+    """Modules from outside the release that the services cannot start without.
+
+    Only plain imports at the top of a file: one inside try or a function is
+    something the code can do without.
+    """
+    found = set()
+    for module in parse_program(tree).values():
+        for node in module.body:
+            if isinstance(node, ast.Import):
+                found.update(item.name.split(".")[0] for item in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                found.add(node.module.split(".")[0])
+    return sorted(found - {"stream_agent", "__future__"})
+
+
 def release_problem(paths: Paths) -> str | None:
     """What keeps the files on disk from being one whole release; None when they are.
 
@@ -237,7 +337,7 @@ def release_problem(paths: Paths) -> str | None:
     """
     device, pyproject, *agents = places_on_disk(paths)
     version = installed_version(paths.install_root)
-    if version == "unknown" or not (device / "player" / "stream_player.py").is_file():
+    if version == "unknown" or not (paths.install_root / PLAYER_FILE).is_file():
         return "the device program is missing or incomplete"
     if not pyproject.is_file():
         return "pyproject.toml is missing"
@@ -250,6 +350,21 @@ def release_problem(paths: Paths) -> str | None:
             return "the agent package is missing or incomplete"
         if found != version:
             return f"the agent package is {found} but the device program is {version}"
+    problem = code_problem(paths.install_root)
+    if problem:
+        return problem
+    # The services load the installed copy of the agent, not the one in the
+    # device program, so what was found good above must be what is there.
+    source = paths.install_root / AGENT_PACKAGE
+    for path in sorted(source.rglob("*.py")):
+        name = path.relative_to(source)
+        for agent in agents:
+            try:
+                same = (agent / name).read_bytes() == path.read_bytes()
+            except OSError:
+                return f"the agent package has no readable {name.as_posix()}"
+            if not same:
+                return f"{name.as_posix()} of the agent package is not the one of {version}"
     return None
 
 
@@ -333,7 +448,7 @@ def unpack(package: bytes, destination: Path) -> dict[str, Any]:
     written.pop("manifest.json", None)
     if written != manifest["files"]:
         raise UpdateError("package contents do not match its manifest")
-    for required in (*PACKAGE_FILES, f"{AGENT_PACKAGE}/__init__.py", "device/player/stream_player.py"):
+    for required in (*PACKAGE_FILES, f"{AGENT_PACKAGE}/__init__.py", f"{AGENT_PACKAGE}/main.py", PLAYER_FILE):
         if required not in written:
             raise UpdateError(f"package is missing {required}")
     for directory in [destination, *(path for path in destination.rglob("*") if path.is_dir())]:
@@ -385,6 +500,17 @@ class System:
         if result.returncode == 0:
             return None
         return (result.stdout or result.stderr or "syntax check failed").strip()[-200:]
+
+    def missing_modules(self, names: list[str]) -> list[str]:
+        """Which of these the device environment does not have. They are looked up, not imported."""
+        code = (
+            "import importlib.util as u, sys\n"
+            "print(*[n for n in sys.argv[1:] if n not in sys.builtin_module_names and u.find_spec(n) is None])\n"
+        )
+        result = self._run([str(self.paths.venv_python), "-I", "-c", code, *names], timeout=30)
+        if result.returncode != 0:
+            raise UpdateError("the device environment could not be checked")
+        return result.stdout.split()
 
     def restart_services(self) -> None:
         if self._run(["systemctl", "is-system-running"], timeout=15).stdout.strip() == "stopping":
@@ -963,6 +1089,9 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         problem = system.syntax_error(sorted((paths.staging / "device").rglob("*.py")))
         if problem:
             raise UpdateError(f"release does not parse on this device: {problem}")
+        problem = code_problem(paths.staging)
+        if problem:
+            raise UpdateError(f"release is not complete: {problem}")
         agent_dir = system.agent_package_dir()
         targets = [paths.install_root / "device", paths.install_root / "pyproject.toml", agent_dir]
         for target in targets:
@@ -979,6 +1108,10 @@ def apply(paths: Paths, system: System) -> tuple[bool, str]:
         problem = release_problem(paths)
         if problem:
             raise UpdateError(f"installed release is not whole, an update could not be undone: {problem}")
+        for tree, which in ((paths.install_root, "installed release"), (paths.staging, "release")):
+            absent = system.missing_modules(outside_modules(tree))
+            if absent:
+                raise UpdateError(f"{which} needs {', '.join(absent)}, which this device does not have")
         if shutil.disk_usage(paths.install_root).free < MIN_FREE_BYTES:
             raise UpdateError("not enough free disk space for an update that can be undone")
         expect = expectation(system)

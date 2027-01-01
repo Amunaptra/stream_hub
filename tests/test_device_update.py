@@ -33,13 +33,18 @@ REQUIREMENTS = b"fastapi==0.139.2\n"
 UPDATER_FILE = "device/installer/update/stream_hub_update.py"
 
 
+def player(version: str) -> bytes:
+    return f'from stream_agent import __version__\n\nRELEASE = "{version}"\n'.encode()
+
+
 def release(version: str, **extra: bytes) -> dict[str, bytes]:
     files = {
         "pyproject.toml": f'version = "{version}"\n'.encode(),
         "requirements-device.txt": REQUIREMENTS,
         "device/agent/stream_agent/__init__.py": f'__version__ = "{version}"\n'.encode(),
-        "device/agent/stream_agent/heartbeat.py": f"# agent {version}\n".encode(),
-        "device/player/stream_player.py": f"# player {version}\n".encode(),
+        "device/agent/stream_agent/main.py": b"from .heartbeat import beat\n\nAPP = beat\n",
+        "device/agent/stream_agent/heartbeat.py": f'def beat():\n    return "{version}"\n'.encode(),
+        "device/player/stream_player.py": player(version),
         "device/installer/install.sh": b"#!/usr/bin/env bash\n",
         UPDATER_FILE: b"# updater 1\n",
     }
@@ -120,6 +125,7 @@ class FakeSystem:
         self.progress = 500
         self.crashes = 0
         self.syntax: str | None = None
+        self.absent: set[str] = set()
         self.needs: list[str] = []
 
     def agent_package_dir(self) -> Path:
@@ -129,6 +135,9 @@ class FakeSystem:
         assert files and all(path.suffix == ".py" for path in files)
         self.checked = list(files)
         return self.syntax
+
+    def missing_modules(self, names):
+        return [name for name in names if name in self.absent]
 
     def player_state(self):
         status = self.before.pop(0) if len(self.before) > 1 else self.before[0]
@@ -189,7 +198,7 @@ def test_good_release_is_installed_and_kept(tmp_path) -> None:
     assert ok and "updated 0.1.14 -> 0.1.15" in message
     assert device.version() == "0.1.15"
     assert '"0.1.15"' in device.agent_version()
-    assert (device.paths.install_root / "device/player/stream_player.py").read_bytes() == b"# player 0.1.15\n"
+    assert (device.paths.install_root / "device/player/stream_player.py").read_bytes() == player("0.1.15")
     assert (device.paths.install_root / "pyproject.toml").read_bytes() == b'version = "0.1.15"\n'
     assert system.restarts == 1 and system.needs[0] == "playing"
     assert device.result() | {"finished_at": 0} == {
@@ -1698,9 +1707,21 @@ def lose(device, what: str) -> None:
         shutil.rmtree(device.agent_dir)
     elif what == "agent-other-version":
         (device.agent_dir / "__init__.py").write_text('__version__ = "0.1.9"\n')
+    elif what == "player-empty":
+        (root / "device/player/stream_player.py").write_bytes(b"")
+    elif what == "agent-entry":
+        (device.agent_dir / "main.py").unlink()
+    elif what == "agent-module-empty":
+        (device.agent_dir / "heartbeat.py").write_bytes(b"")
+    elif what == "source-entry":
+        (root / "device/agent/stream_agent/main.py").unlink()
+    elif what == "module-gone-everywhere":
+        (device.agent_dir / "heartbeat.py").unlink()
+        (root / "device/agent/stream_agent/heartbeat.py").unlink()
 
 
-LOSSES = ["program", "player", "pyproject", "agent", "agent-other-version"]
+LOSSES = ["program", "player", "pyproject", "agent", "agent-other-version", "player-empty", "agent-entry",
+          "agent-module-empty", "source-entry", "module-gone-everywhere"]
 
 
 @pytest.mark.parametrize("what", LOSSES)
@@ -1790,3 +1811,188 @@ def test_late_proof_starts_a_new_watch_that_can_still_succeed(tmp_path) -> None:
     ok, message = updater.apply(device.paths, Timeline(device, reports, "playing"))
 
     assert ok and int(re.search(r"verified in (\d+)s", message).group(1)) >= 44
+
+
+# --- a release is its code, not its version number (review of 794c964) --------
+
+AGENT_SOURCES = sorted((ROOT / "device/agent/stream_agent").glob("*.py"))
+
+
+def real_release(version: str) -> dict[str, bytes]:
+    """The code of this repository under another version number."""
+    files = release(version)
+    for path in [*AGENT_SOURCES, ROOT / "device/player/stream_player.py"]:
+        files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
+    files["device/agent/stream_agent/__init__.py"] = f'__version__ = "{version}"\n'.encode()
+    return files
+
+
+def real_device(tmp_path) -> Device:
+    device = Device(tmp_path)
+    for name, body in real_release("0.1.14").items():
+        (device.paths.install_root / name).write_bytes(body)
+        if name.startswith(updater.AGENT_PACKAGE):
+            (device.agent_dir / Path(name).name).write_bytes(body)
+    return device
+
+
+def test_code_of_this_repository_passes_its_own_check(tmp_path) -> None:
+    """If this fails, devices would refuse the release that is being written."""
+    assert updater.code_problem(ROOT) is None
+    assert updater.release_problem(real_device(tmp_path).paths) is None
+
+
+def test_entry_that_is_checked_is_the_one_the_service_starts() -> None:
+    unit = (ROOT / "device/installer/systemd/stream-agent.service").read_text()
+    assert f"uvicorn {':'.join(updater.AGENT_ENTRY)} " in unit
+    unit = (ROOT / "device/installer/systemd/stream-player.service").read_text()
+    assert f"/opt/stream-hub-device/{updater.PLAYER_FILE}\n" in unit
+
+
+@pytest.mark.parametrize("how", ["gone", "empty", "half"])
+@pytest.mark.parametrize("name", [path.name for path in AGENT_SOURCES])
+def test_any_damaged_agent_file_is_seen(tmp_path, name, how) -> None:
+    def damage(path: Path) -> None:
+        if how == "gone":
+            path.unlink()
+        else:
+            path.write_bytes(b"" if how == "empty" else path.read_bytes()[:path.stat().st_size // 2])
+
+    device = real_device(tmp_path)
+    installed = device.agent_dir / name
+    whole = installed.read_bytes()
+    damage(installed)
+    assert updater.release_problem(device.paths), "installed copy"
+    if how == "half":
+        return  # a file cut between two statements can still be valid code
+    installed.write_bytes(whole)
+    assert updater.release_problem(device.paths) is None
+    damage(device.paths.install_root / updater.AGENT_PACKAGE / name)
+    assert updater.code_problem(device.paths.install_root), "device program"
+
+
+@pytest.mark.parametrize("name", [path.name for path in AGENT_SOURCES])
+def test_release_without_one_of_its_files_never_reaches_a_restart(tmp_path, name) -> None:
+    """Codex, case 2: a candidate without main.py restarted both services before it was undone."""
+    device = real_device(tmp_path)
+    before = snapshot(device.paths.install_root)
+    files = real_release("0.1.15")
+    del files[f"{updater.AGENT_PACKAGE}/{name}"]
+    device.request(files, "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "refused" in message
+    assert system.restart_attempts == 0 and snapshot(device.paths.install_root) == before
+    assert not device.paths.state_file.exists()
+
+
+def test_agent_file_lost_while_the_agent_runs_stops_the_update(tmp_path) -> None:
+    """Codex, case 1, before the update: the old release could not be started again."""
+    device = real_device(tmp_path)
+    (device.agent_dir / "main.py").unlink()
+    device.request(real_release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "installed release is not whole" in message and "main.py" in message
+    assert system.restart_attempts == 0 and device.version() == "0.1.14"
+
+
+@pytest.mark.parametrize("comeback", ["boot", "running"])
+def test_agent_file_lost_during_the_update_is_not_reported_as_undone(tmp_path, monkeypatch, comeback) -> None:
+    """Codex, case 1, during the update: the record was dropped and 0.1.14 called back."""
+    device = real_device(tmp_path)
+    device.request(real_release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+
+    def cut():
+        raise Cut
+
+    with monkeypatch.context() as patch:
+        patch.setattr(system, "restart_services", cut)
+        with pytest.raises(Cut):
+            updater.apply(device.paths, system)
+    (updater.old_name(device.agent_dir) / "main.py").unlink()
+
+    with pytest.raises(updater.UpdateError, match="main.py"):
+        if comeback == "boot":
+            updater.recover(device.paths)
+        else:
+            updater.recover_running(device.paths, system)
+
+    assert device.paths.state_file.exists()
+    assert device.result()["ok"] is False and "could not be undone" in device.result()["message"]
+
+
+@pytest.mark.parametrize(("body", "needs"), [
+    (b"from .heartbeat import missing\nAPP = 1\n", "missing from stream_agent.heartbeat"),
+    (b"import stream_agent.absent\nAPP = 1\n", "stream_agent.absent"),
+    (b"from . import absent\nAPP = 1\n", "absent from stream_agent"),
+    (b"def start():\n    from .absent import x\nAPP = 1\n", "stream_agent.absent"),
+    (b"from .heartbeat import beat\n", "has no APP"),
+])
+def test_release_whose_files_do_not_fit_together_is_refused(tmp_path, body, needs) -> None:
+    device = Device(tmp_path)
+    device.request(release("0.1.15", **{f"{updater.AGENT_PACKAGE}/main.py": body}), "0.1.15")
+    system = FakeSystem(device)
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and "release is not complete" in message and needs in message
+    assert system.restart_attempts == 0
+
+
+def test_ways_of_importing_that_are_fine_are_not_refused(tmp_path) -> None:
+    package = updater.AGENT_PACKAGE
+    extra = {
+        f"{package}/main.py": b"import stream_agent.sub.deep as deep\nfrom .sub import deep as d, VALUE\n"
+                              b"from .heartbeat import *\nfrom . import __version__, heartbeat\n"
+                              b"try:\n    import fast\nexcept ImportError:\n    fast = None\n"
+                              b"if fast:\n    APP = fast\nelse:\n    APP = deep\n",
+        f"{package}/sub/__init__.py": b"VALUE: int = 1\n",
+        f"{package}/sub/deep.py": b"from ..heartbeat import beat\nfrom . import VALUE\n",
+    }
+    device = Device(tmp_path)
+    device.request(release("0.1.15", **extra), "0.1.15")
+    system = FakeSystem(device)
+    system.absent = {"fast"}
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert ok, message
+
+
+@pytest.mark.parametrize("which", ["release", "installed release"])
+def test_library_the_device_does_not_have_stops_the_update(tmp_path, which) -> None:
+    device = Device(tmp_path)
+    main = f"{updater.AGENT_PACKAGE}/main.py"
+    needy = b"import uvicorn.config\nAPP = uvicorn\n"
+    if which == "release":
+        device.request(release("0.1.15", **{main: needy}), "0.1.15")
+    else:
+        (device.paths.install_root / main).write_bytes(needy)
+        (device.agent_dir / "main.py").write_bytes(needy)
+        device.request(release("0.1.15"), "0.1.15")
+    system = FakeSystem(device)
+    system.absent = {"uvicorn"}
+
+    ok, message = updater.apply(device.paths, system)
+
+    assert not ok and f"{which} needs uvicorn, which this device does not have" in message
+    assert system.restart_attempts == 0
+
+
+def test_libraries_are_looked_up_in_the_device_environment(tmp_path) -> None:
+    class ThisPython(updater.System):
+        @staticmethod
+        def _run(command, timeout=60):
+            return updater.subprocess.run([sys.executable, *command[1:]], capture_output=True, text=True,
+                                          timeout=timeout)
+
+    system = ThisPython(Device(tmp_path).paths)
+
+    assert system.missing_modules(updater.outside_modules(ROOT)) == []
+    assert system.missing_modules(["sys", "json", "no_such_library"]) == ["no_such_library"]
